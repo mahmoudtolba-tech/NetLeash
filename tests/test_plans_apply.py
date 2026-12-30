@@ -77,7 +77,9 @@ def human(monkeypatch):
 
 
 def approve(lab, pid, *flags):
-    return main(["-i", lab["inv_path"], "-p", lab["pol_path"], "approve", pid, "--device-timeout", "10", *flags])
+    # 30 s per device keeps a loaded CI machine from timing out a normal apply; the SSH-drop tests
+    # pass a shorter one (they wait out the deadline on purpose; the last --device-timeout wins).
+    return main(["-i", lab["inv_path"], "-p", lab["pol_path"], "approve", pid, "--device-timeout", "30", *flags])
 
 
 def propose(lab, lines=LOOP, devices=("lab1",), post_checks=None, intent="add a test loopback"):
@@ -250,7 +252,7 @@ def test_ssh_drop_mid_apply_rolls_back(lab, human):
     before = _snapshot(s)
     s.drop_after_config_lines = 2  # the session dies after two config lines (once)
     pid = propose(lab)
-    assert approve(lab, pid, "--experimental-rollback") == 3
+    assert approve(lab, pid, "--experimental-rollback", "--device-timeout", "10") == 3
     assert s.dropped
     assert _snapshot(s) == before
     assert lab["tools"].plan_status(pid)["results"][0]["rollback"] == "ok"
@@ -276,7 +278,7 @@ def test_multi_device_failure_rolls_back_devices_already_done(lab, human):
     b1, b2 = _snapshot(s1), _snapshot(s2)
     pid = propose(lab, devices=("lab1", "lab2"))
     s2.drop_after_config_lines = 0  # lab1 applies fine, lab2's session dies on its first config line
-    assert approve(lab, pid, "--experimental-rollback") == 3
+    assert approve(lab, pid, "--experimental-rollback", "--device-timeout", "10") == 3
     assert s2.dropped
     assert _snapshot(s1) == b1 and _snapshot(s2) == b2
     res = {r["device"]: r for r in lab["tools"].plan_status(pid)["results"]}
@@ -439,6 +441,14 @@ def test_second_approve_after_code_cannot_double_apply(lab, human):
     human["during"] = lambda: PlanStore().set_state(pid, "applying")  # another approve got there first
     assert approve(lab, pid, "--experimental-rollback") == 2
     assert lab["stubs"][0].config_received == []
+
+
+def test_post_check_limit_does_not_count_startup(monkeypatch):
+    """A slow child start-up (a loaded machine) must not fail a good post-check."""
+    import netleash.apply as ap
+
+    monkeypatch.setattr(ap, "POST_CHECK_TIMEOUT", 0.05)  # tiny match limit; start-up takes far longer
+    assert ap.search_limited("Loopback9", "interface Loopback9") is True
 
 
 def test_post_check_regex_is_time_limited():

@@ -29,6 +29,7 @@ from .policy import FAMILY, Policy
 from .textsafe import redact
 
 POST_CHECK_TIMEOUT = 2.0
+STARTUP_TIMEOUT = 60.0
 
 # Platforms whose automatic rollback is proven in the lab. Empty until the FRR lab can run
 # (FRR's daemons need SYS_ADMIN at start-up, which the lab container does not get).
@@ -173,6 +174,10 @@ def search_limited(pattern: str, text: str, timeout: float = None) -> bool | Non
     p.start()
     child.close()
     try:
+        # Process start-up is not the regex's fault: wait (generously) for "ready" first, so a slow,
+        # loaded machine cannot turn a good post-check into a failure. Only the match is time-limited.
+        if not parent.poll(STARTUP_TIMEOUT) or parent.recv() != "ready":
+            return None
         if parent.poll(POST_CHECK_TIMEOUT if timeout is None else timeout):
             return bool(parent.recv())
         return None

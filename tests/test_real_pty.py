@@ -111,7 +111,7 @@ def test_approve_on_a_real_terminal(pty_lab):
         return None
 
     rc, out = _run_on_pty(["-i", inv, "-p", pol, "approve", r["plan_id"], "--experimental-rollback",
-                           "--device-timeout", "10"], env, answer)
+                           "--device-timeout", "30"], env, answer)
     assert rc == 0, out
     assert "Traceback" not in out and f"plan {r['plan_id']}: applied" in out
     assert "description from a real pty" in s.config_received
