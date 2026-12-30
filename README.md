@@ -42,6 +42,10 @@ netleash creds set device:core-1     # stored in your OS keyring
 netleash show core-1 "show ip interface brief"
 ```
 
+No OS keyring (a headless server or container)? NetLeash refuses plain-text keyring backends, so
+use `auth: env:NETLEASH_PW_CORE1` in the inventory and export that variable in the shell that runs
+NetLeash, or `auth: agent` with ssh-agent.
+
 ### Claude Code
 
 ```bash
