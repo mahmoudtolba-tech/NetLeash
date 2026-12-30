@@ -11,6 +11,7 @@ The network is removed after the run; the image tag is ours only (rmi by tag, ne
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import shutil
 import subprocess
@@ -33,16 +34,15 @@ pytestmark = pytest.mark.lab
 LAB_DIR = Path(__file__).parent / "lab"
 IMAGE = "netleash-lab-frr:test"
 NETWORK = "netleash-lab"
-# NET_ADMIN: zebra programs routes in the container's own namespace (security OK 12-30).
-# The rest: sshd privilege separation and FRR dropping to the frr user (all in Docker's default
-# set). OK'd by security 12-30.
-# DAC_OVERRIDE is NOT used: the lab frr.conf is 0644.
-LAB_CAPS = ["NET_ADMIN", "SETUID", "SETGID", "CHOWN", "FOWNER", "SYS_CHROOT", "KILL"]
+# sshd privilege separation and FRR dropping to the frr user (all in Docker's default set), OK'd by
+# security 12-30. No NET_ADMIN (no zebra: nothing programs routes), no DAC_OVERRIDE (lab files 0644).
+# The lab runs mgmtd + staticd only, so it proves config-level rollback of FRR static-route
+# configuration; interface and routing-protocol config are NOT lab-proven.
+LAB_CAPS = ["SETUID", "SETGID", "CHOWN", "FOWNER", "SYS_CHROOT", "KILL"]
 
 POLICY = {"roles": {"lab": {
     "read_allow": [r"show .*"],
-    "config_allow": [r"ip route [0-9./]+ Null0", r"interface (lo|lo\d+|eth0)", r"description [ -~]{1,80}",
-                     r"router ospf", r"network [0-9./]+ area \d+", r"bogus.*"],
+    "config_allow": [r"ip route [0-9./]+ Null0", r"interface eth0", r"description [ -~]{1,80}", r"bogus.*"],
 }}}
 
 
@@ -77,6 +77,10 @@ def frr(tmp_path_factory):
             pytest.fail("lab container did not start sshd:\n" + logs.stderr[-2000:])
         yield {"name": name, "host": ip, "port": 22, "password": password}
     finally:
+        log_to = os.environ.get("NETLEASH_LAB_LOG")
+        if log_to:  # container log for debugging, canary removed
+            logs = _docker("logs", name, check=False)
+            Path(log_to).write_text((logs.stdout + logs.stderr).replace(password, "<canary>"))
         _docker("rm", "-f", name, check=False)
         _docker("network", "rm", NETWORK, check=False)
 
@@ -119,15 +123,15 @@ def _approve(lab, pid):
 
 def test_read_and_redaction(lab):
     r = lab["tools"].run_show("frr1", "show running-config")
-    assert r["ok"] and "router ospf" in r["output"]["text"]
+    assert r["ok"] and "ip route 10.50.0.0/24 Null0" in r["output"]["text"]
     assert lab["password"] not in json.dumps(r)
     assert lab["tools"].device_facts("frr1")["aliases"] == "none"
 
 
 def test_apply_and_real_diff(lab):
     before = _running(lab)
-    pid = lab["tools"].propose_change(["frr1"], ["ip route 10.60.0.0/24 Null0", "interface lo",
-                                                 " description changed by netleash"], "lab apply",
+    pid = lab["tools"].propose_change(["frr1"], ["ip route 10.60.0.0/24 Null0", "ip route 10.60.1.0/24 Null0"],
+                                      "lab apply",
                                       [{"command": "show running-config", "expect": r"10\.60\.0\.0/24"}])["plan_id"]
     assert _approve(lab, pid) == 0
     st = lab["tools"].plan_status(pid)
@@ -141,8 +145,8 @@ def test_apply_and_real_diff(lab):
 def test_failed_post_check_rolls_back_with_empty_diff(lab):
     """Design test 6: backup vs post-rollback running-config diff is EMPTY."""
     before = _running(lab)
-    pid = lab["tools"].propose_change(["frr1"], ["ip route 10.61.0.0/24 Null0", "router ospf",
-                                                 " network 10.61.0.0/24 area 0"], "lab rollback",
+    pid = lab["tools"].propose_change(["frr1"], ["ip route 10.61.0.0/24 Null0", "no ip route 10.51.0.0/24 Null0"],
+                                      "lab rollback",
                                       [{"command": "show running-config", "expect": "will-not-match"}])["plan_id"]
     assert _approve(lab, pid) == 3
     st = lab["tools"].plan_status(pid)
@@ -164,7 +168,7 @@ def test_config_error_rolls_back(lab):
 def test_ssh_drop_mid_apply_rolls_back(lab):
     """Kill the netops session inside the lab container while the plan is being applied."""
     before = _running(lab)
-    lines = ["ip route 10.63.0.0/24 Null0", "interface lo"] + [f" description step {i}" for i in range(40)]
+    lines = [f"ip route 10.63.{i}.0/24 Null0" for i in range(60)]
     pid = lab["tools"].propose_change(["frr1"], lines, "lab drop")["plan_id"]
     backups = PlanStore().root.parent / "backups" / "frr1"
     seen = set(backups.glob("*.cfg")) if backups.exists() else set()
@@ -190,3 +194,26 @@ def test_mgmt_interface_refused(lab):
     pid = lab["tools"].propose_change(["frr1"], ["interface eth0", " description no"], "touch mgmt")["plan_id"]
     assert _approve(lab, pid) == 2
     assert PlanStore().state(pid)["state"] == "proposed"
+
+
+def test_failed_rollback_marks_needs_human(lab, monkeypatch):
+    """A rollback that does not restore the backup (simulated: the applier computes no commands)
+    is caught by the real empty-diff check on FRR and marks the device needs-human."""
+    from netleash import apply as apply_mod
+    from netleash.plans import NeedsHuman
+
+    before = _running(lab)
+    monkeypatch.setattr(apply_mod.cfgdiff, "rollback_commands", lambda backup, current: [])
+    pid = lab["tools"].propose_change(["frr1"], ["ip route 10.64.0.0/24 Null0"], "lab bad rollback",
+                                      [{"command": "show running-config", "expect": "will-not-match"}])["plan_id"]
+    assert _approve(lab, pid) == 4
+    st = lab["tools"].plan_status(pid)
+    assert st["state"] == "failed" and st["results"][0]["rollback"] == "failed"
+    assert "+ ip route 10.64.0.0/24 Null0" in st["results"][0]["rollback_diff"]["text"]
+    assert "frr1" in NeedsHuman().all()
+    monkeypatch.undo()
+    # clean the device for the other tests and clear the mark (human steps)
+    with lab["ops"]._session(lab["inv"].get("frr1")) as conn:
+        conn.send_config_set(["no ip route 10.64.0.0/24 Null0"], cmd_verify=False)
+    assert cfgdiff.diff(before, _running(lab)) == []
+    assert main(["-i", lab["inv_path"], "clear", "frr1"]) == 0
