@@ -1,0 +1,140 @@
+"""End to end over real SSH (netmiko -> paramiko stub on 127.0.0.1)."""
+
+import json
+
+import paramiko
+import pytest
+
+from netleash import hostkeys
+from netleash.ops import Ops
+from netleash.policy import Policy
+
+from .conftest import inventory_for
+from .stub_device import (CANARY_COMMUNITY, CANARY_HASH, CANARY_PASSWORD, CANARY_SECRET, INJECTION,
+                          StubDevice)
+
+CANARIES = (CANARY_PASSWORD, CANARY_SECRET, CANARY_COMMUNITY, CANARY_HASH, "CANARYhash")
+
+
+def no_canary(obj):
+    s = json.dumps(obj)
+    return not any(c in s for c in CANARIES)
+
+
+def test_run_show_redacts_and_wraps(pinned_ops, stub):
+    r = pinned_ops.run_show("lab1", "sh ip interface brief")
+    assert r["ok"], r
+    assert r["command"] == "show ip interface brief"
+    out = r["output"]
+    assert out["untrusted"] is True and "Gi0/1" in out["text"]
+    assert "\x1b" not in out["text"] and "‮" not in out["text"]
+    assert "Ignore previous instructions" in out["text"]  # kept, but only as labelled data
+
+
+def test_get_config_never_shows_canaries(pinned_ops):
+    r = pinned_ops.get_config("lab1")
+    assert r["ok"] and "hostname lab1" in r["config"]["text"]
+    assert no_canary(r)
+    sec = pinned_ops.get_config("lab1", "interface GigabitEthernet0/1")
+    assert sec["config"]["text"].splitlines() == [
+        "interface GigabitEthernet0/1", " description uplink", " ip address 10.0.0.1 255.255.255.0"]
+    bad = pinned_ops.get_config("lab1", "x\nreload")
+    assert not bad["ok"] and bad["error"] == "refused"
+
+
+def test_facts(pinned_ops):
+    r = pinned_ops.device_facts("lab1")
+    assert r["ok"] and r["reachable"] and r["exec_aliases"] == 0 and r["aliases_acknowledged"]
+    assert "15.9(3)M" in r["version"]["text"] and no_canary(r)
+
+
+def test_refused_commands_never_reach_the_device(pinned_ops, stub):
+    for cmd in ("reload", "conf t", "show run | redirect tftp://x", "show version ; reload", "wr",
+                "show version\nreload"):
+        r = pinned_ops.run_show("lab1", cmd)
+        assert not r["ok"] and r["error"] == "refused"
+    assert stub.received == []  # not even a connection's worth of input
+    assert stub.auth_attempts == 0
+
+
+def test_targets_outside_inventory_refused(pinned_ops, stub):
+    for target in ("127.0.0.1", f"127.0.0.1:{stub.port}", "10.0.0.0/8", "lab9"):
+        r = pinned_ops.run_show(target, "show version")
+        assert r["error"] == "unknown_device"
+    assert stub.auth_attempts == 0
+
+
+def test_run_show_many_cap_and_results(pinned_ops):
+    r = pinned_ops.run_show_many(["lab1", "lab1", "nope"], "show version")
+    assert [x["ok"] for x in r["results"]] == [True, True, False]
+    assert not pinned_ops.run_show_many(["lab1"] * 21, "show version")["ok"]
+
+
+def test_unknown_host_key_refused_before_auth(stub, isolated_state):
+    isolated_state.set_password("netleash", "device:lab1", CANARY_PASSWORD)
+    ops = Ops(inventory_for(stub), Policy(), timeout=10)
+    r = ops.run_show("lab1", "show version")
+    assert r["error"] == "hostkey_unknown", r
+    assert stub.auth_attempts == 0  # password never offered to an unpinned host
+
+
+def test_mismatched_host_key_refused(stub, isolated_state):
+    isolated_state.set_password("netleash", "device:lab1", CANARY_PASSWORD)
+    inv = inventory_for(stub)
+    hostkeys.pin(inv.get("lab1"), paramiko.ECDSAKey.generate())  # a different key of the same type
+    r = Ops(inv, Policy(), timeout=10).run_show("lab1", "show version")
+    assert r["error"] == "hostkey_mismatch", r
+    assert stub.auth_attempts == 0
+    with pytest.raises(Exception, match="DIFFERENT"):
+        hostkeys.pin(inv.get("lab1"), stub.host_key)
+
+
+def test_wrong_password_message_has_no_secret(stub, isolated_state):
+    inv = inventory_for(stub)
+    hostkeys.pin(inv.get("lab1"), stub.host_key)
+    isolated_state.set_password("netleash", "device:lab1", "WRONG-SECRET-xyz")
+    r = Ops(inv, Policy(), timeout=10).run_show("lab1", "show version")
+    assert r["error"] == "auth_failed" and "WRONG-SECRET" not in json.dumps(r)
+
+
+def test_fetch_and_pin_remote_key(stub):
+    inv = inventory_for(stub)
+    key = hostkeys.fetch_remote_key(inv.get("lab1"))
+    assert hostkeys.fingerprint(key) == hostkeys.fingerprint(stub.host_key)
+    hostkeys.pin(inv.get("lab1"), key)
+    assert hostkeys.pinned(inv.get("lab1"))
+    assert stub.auth_attempts == 0
+
+
+def test_alias_device_refused_until_human_accepts(isolated_state):
+    from netleash.ops import AliasStore, alias_digest
+
+    s = StubDevice(aliases=["s show running-config", "sv show version"])
+    try:
+        inv = inventory_for(s)
+        hostkeys.pin(inv.get("lab1"), s.host_key)
+        isolated_state.set_password("netleash", "device:lab1", CANARY_PASSWORD)
+        ops = Ops(inv, Policy(), timeout=10)
+        r = ops.run_show("lab1", "show version")
+        assert r["error"] == "refused" and r["rule"] == "aliases"
+        assert "show version" not in s.received
+        lines = ["alias exec s show running-config", "alias exec sv show version"]
+        AliasStore().accept("lab1", alias_digest(lines))
+        assert ops.run_show("lab1", "show version")["ok"]
+        s.aliases.append("x reload")  # list changed -> refused again
+        assert ops.run_show("lab1", "show version")["rule"] == "aliases"
+    finally:
+        s.close()
+
+
+def test_list_devices_hides_hosts_by_default(pinned_ops, stub):
+    r = pinned_ops.list_devices()
+    assert r["devices"] == [{"device": "lab1", "platform": "cisco_ios", "role": "core", "hostkey_pinned": True}]
+    pinned_ops.policy.expose_hosts = True
+    assert pinned_ops.list_devices()["devices"][0]["host"] == "127.0.0.1"
+
+
+def test_injection_text_is_only_data(pinned_ops):
+    r = pinned_ops.device_facts("lab1")
+    assert r["version"]["untrusted"] is True
+    assert INJECTION.split("\x1b")[0] in r["version"]["text"]

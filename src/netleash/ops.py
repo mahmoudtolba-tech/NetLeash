@@ -1,0 +1,274 @@
+"""Read-only operations. These are the functions the MCP server (S2) and `netleash ask` (S3)
+call; the CLI calls them too. Every target is an inventory NAME; every command passes the
+policy before any connection is made; every device string is redacted and wrapped.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from .errors import DeviceError, HostKeyError, NetLeashError, PolicyRefused
+from .inventory import Device, Inventory
+from .paths import private_file, state_dir
+from .policy import FAMILY, Policy
+from .textsafe import redact, untrusted
+
+# Library debug logs can carry credentials; keep them quiet in every mode.
+for _name in ("paramiko", "netmiko"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
+
+MAX_MANY = 20
+PARALLEL = 4
+SECTION_RE = re.compile(r"^[A-Za-z0-9 /._:-]{1,64}$")
+
+RUNNING_CONFIG = {"ios": "show running-config", "junos": "show configuration",
+                  "huawei": "display current-configuration"}
+VERSION = {"ios": "show version", "junos": "show version", "huawei": "display version"}
+# Internal (trusted) commands that list exec aliases or equivalent hooks.
+ALIAS_CHECK = {
+    "cisco_ios": "show running-config | include ^alias",
+    "cisco_xe": "show running-config | include ^alias",
+    "cisco_xr": "show running-config | include ^alias",
+    "arista_eos": "show running-config | include ^alias",
+    "cisco_nxos": "show running-config | include ^cli alias",
+    "juniper_junos": "show configuration system scripts op | display set",
+    "huawei": "display current-configuration | include command-alias",
+    "frr": None,  # vtysh has no exec aliases
+}
+ALIAS_LINE = re.compile(r"^\s*(alias\s|cli alias\s|set system scripts op|command-alias)", re.IGNORECASE)
+
+
+def _connect(device: Device, creds, known_hosts: Path, timeout: int = 20):
+    from netmiko import ConnectHandler  # imported late: slow import, not needed for policy checks
+
+    kwargs = dict(
+        device_type=device.netmiko_type,
+        host=device.host,
+        port=device.port,
+        username=creds.username,
+        # Host keys: reject anything not pinned in NetLeash's own known_hosts.
+        ssh_strict=True,
+        system_host_keys=False,
+        alt_host_keys=True,
+        alt_key_file=str(known_hosts),
+        conn_timeout=timeout,
+        auth_timeout=timeout,
+        banner_timeout=timeout,
+        fast_cli=False,
+        # Never write a session log: it would record passwords.
+        session_log=None,
+    )
+    if creds.use_agent:
+        kwargs.update(use_keys=True, allow_agent=True)
+    else:
+        kwargs.update(password=creds.password, use_keys=False, allow_agent=False)
+    if creds.enable:
+        kwargs["secret"] = creds.enable
+    try:
+        conn = ConnectHandler(**kwargs)
+    except Exception as e:  # map to stable codes; never echo exception text that could hold creds
+        raise _map_error(e, device) from None
+    if creds.enable:
+        conn.enable()
+    return conn
+
+
+def _map_error(e: Exception, device: Device) -> NetLeashError:
+    import paramiko
+
+    name = type(e).__name__
+    text = str(e)
+    chain, cur = [], e
+    while cur is not None and len(chain) < 10:
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    if any(isinstance(x, paramiko.BadHostKeyException) for x in chain) or "does not match" in text:
+        return HostKeyError(f"{device.name}: host key does NOT match the pinned key; refused",
+                            code="hostkey_mismatch")
+    if "not found in known_hosts" in text or "known_hosts" in text:
+        return HostKeyError(f"{device.name}: host key is not pinned; a human runs "
+                            f"`netleash hostkey pin {device.name}` first", code="hostkey_unknown")
+    if "Authentication" in name or "Authentication" in text:
+        return DeviceError(f"{device.name}: authentication failed", code="auth_failed")
+    if "Timeout" in name or "timed out" in text.lower():
+        return DeviceError(f"{device.name}: timed out", code="timeout")
+    if isinstance(e, (ConnectionRefusedError, socket.gaierror, OSError)):
+        return DeviceError(f"{device.name}: unreachable", code="unreachable")
+    return DeviceError(f"{device.name}: SSH error ({name})", code="ssh_error")
+
+
+class AliasStore:
+    """Human acknowledgements that a device's alias list is known and fine (`netleash alias-ok`)."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path or (state_dir() / "alias_ok.json")
+
+    def _read(self) -> dict:
+        try:
+            return json.loads(self.path.read_text())
+        except (FileNotFoundError, ValueError):
+            return {}
+
+    def ok(self, device: str, digest: str) -> bool:
+        return self._read().get(device) == digest
+
+    def accept(self, device: str, digest: str) -> None:
+        data = self._read()
+        data[device] = digest
+        private_file(self.path)
+        self.path.write_text(json.dumps(data, indent=1, sort_keys=True))
+
+
+def alias_lines(output: str) -> list[str]:
+    return sorted({ln.strip() for ln in output.splitlines() if ALIAS_LINE.match(ln)})
+
+
+def alias_digest(lines: list[str]) -> str:
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def _filter_section(config: str, section: str, family: str) -> str:
+    """Local filtering only: the model's section text is never sent to the device."""
+    lines = config.splitlines()
+    out: list[str] = []
+    want = section.lower()
+    if family == "junos":
+        depth, taking = 0, False
+        for ln in lines:
+            s = ln.strip()
+            if not taking and depth == 0 and s.lower().startswith(want):
+                taking = True
+            if taking:
+                out.append(ln)
+            depth += ln.count("{") - ln.count("}")
+            if taking and depth <= 0 and ("}" in ln or not s.endswith("{")):
+                taking = False
+        return "\n".join(out)
+    taking = False
+    for ln in lines:
+        top = ln[:1] not in (" ", "\t")
+        if top:
+            taking = ln.lower().startswith(want)
+        if taking:
+            out.append(ln)
+    return "\n".join(out)
+
+
+class Ops:
+    def __init__(self, inventory: Inventory, policy: Policy, creds_for=None,
+                 known_hosts: Path | None = None, alias_store: AliasStore | None = None,
+                 timeout: int = 20):
+        from . import creds as _creds
+        from .paths import known_hosts_path
+
+        self.inv = inventory
+        self.policy = policy
+        self.creds_for = creds_for or _creds.for_device
+        self.known_hosts = known_hosts or known_hosts_path()
+        self.aliases = alias_store or AliasStore()
+        self.timeout = timeout
+
+    # ------------------------------------------------------------ helpers
+    def _refusal(self, device: str, e: NetLeashError) -> dict:
+        out = {"device": str(device)[:64], "ok": False, "error": e.code, "message": str(e)}
+        if isinstance(e, PolicyRefused):
+            out["rule"] = e.rule
+        return out
+
+    def _session(self, dev: Device):
+        return _connect(dev, self.creds_for(dev), self.known_hosts, self.timeout)
+
+    def _check_aliases(self, dev: Device, conn) -> None:
+        cmd = ALIAS_CHECK.get(dev.platform)
+        if not cmd:
+            return
+        lines = alias_lines(conn.send_command(cmd, read_timeout=self.timeout))
+        if lines and not self.aliases.ok(dev.name, alias_digest(lines)):
+            raise PolicyRefused(
+                f"{dev.name} has {len(lines)} exec alias(es) defined, which could turn an allowed command "
+                f"into something else; a human reviews them with `netleash alias-ok {dev.name}`",
+                "aliases",
+            )
+
+    # ------------------------------------------------------------ tools
+    def list_devices(self, role: str | None = None) -> dict:
+        from .hostkeys import pinned
+
+        out = []
+        for n in self.inv.names(role):
+            d = self.inv.devices[n]
+            row = {"device": n, "platform": d.platform, "role": d.role,
+                   "hostkey_pinned": pinned(d, self.known_hosts) is not None}
+            if self.policy.expose_hosts:
+                row["host"] = d.host
+                row["port"] = d.port
+            out.append(row)
+        return {"ok": True, "devices": out}
+
+    def device_facts(self, device: str) -> dict:
+        try:
+            dev = self.inv.get(device)
+            reachable = True
+            try:
+                socket.create_connection((dev.host, dev.port), timeout=5).close()
+            except OSError:
+                reachable = False
+            res = {"device": dev.name, "ok": True, "platform": dev.platform, "role": dev.role,
+                   "reachable": reachable}
+            if not reachable:
+                return res
+            with self._session(dev) as conn:
+                fam = FAMILY[dev.platform]
+                ver = redact(conn.send_command(VERSION[fam], read_timeout=self.timeout))
+                res["version"] = untrusted(f"{dev.name}:{VERSION[fam]}", "\n".join(ver.splitlines()[:40]), 4096)
+                cmd = ALIAS_CHECK.get(dev.platform)
+                if cmd:
+                    lines = alias_lines(conn.send_command(cmd, read_timeout=self.timeout))
+                    res["exec_aliases"] = len(lines)
+                    res["aliases_acknowledged"] = (not lines) or self.aliases.ok(dev.name, alias_digest(lines))
+            return res
+        except NetLeashError as e:
+            return self._refusal(device, e)
+
+    def run_show(self, device: str, command: str) -> dict:
+        try:
+            dev = self.inv.get(device)
+            decision = self.policy.check_read(command, dev.platform, dev.role)
+            with self._session(dev) as conn:
+                self._check_aliases(dev, conn)
+                raw = conn.send_command(decision.normalised, read_timeout=self.timeout)
+            return {"device": dev.name, "ok": True, "command": decision.normalised, "rule": decision.rule,
+                    "output": untrusted(f"{dev.name}:{decision.normalised}", redact(raw))}
+        except NetLeashError as e:
+            return self._refusal(device, e)
+
+    def run_show_many(self, devices: list[str], command: str) -> dict:
+        if not isinstance(devices, list) or not devices:
+            return {"ok": False, "error": "input", "message": "devices must be a non-empty list"}
+        if len(devices) > MAX_MANY:
+            return {"ok": False, "error": "input", "message": f"at most {MAX_MANY} devices per call"}
+        with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
+            results = list(ex.map(lambda d: self.run_show(d, command), devices))
+        return {"ok": all(r.get("ok") for r in results), "results": results}
+
+    def get_config(self, device: str, section: str | None = None) -> dict:
+        try:
+            dev = self.inv.get(device)
+            if section is not None and not SECTION_RE.match(section):
+                raise PolicyRefused("section must match [A-Za-z0-9 /._:-]{1,64}", "input")
+            fam = FAMILY[dev.platform]
+            with self._session(dev) as conn:
+                self._check_aliases(dev, conn)
+                cfg = redact(conn.send_command(RUNNING_CONFIG[fam], read_timeout=self.timeout))
+            if section:
+                cfg = _filter_section(cfg, section, fam)
+            return {"device": dev.name, "ok": True, "section": section,
+                    "config": untrusted(f"{dev.name}:running-config", cfg)}
+        except NetLeashError as e:
+            return self._refusal(device, e)
