@@ -23,6 +23,11 @@ _SECRET_WORD = re.compile(
 )
 # Hash-looking tokens anywhere ($1$..., $9$..., Junos "$9$...", type-7 strings after `7`).
 _HASH_TOKEN = re.compile(r"\$\d+\$[^\s\"']+")
+# SSH public keys (e.g. Junos `ssh-ed25519 "AAAA..."`, IOS `key-string` blocks): mask the key body.
+_SSH_PUBKEY = re.compile(
+    r"((?:ssh-(?:rsa|dss|ed25519|ed448)|ecdsa-sha2-[a-z0-9]+|sk-[a-z0-9@.-]+)\s+)"
+    r"\"?[A-Za-z0-9+/=]{16,}\"?"
+)
 # PEM-style blocks.
 _PEM = re.compile(r"-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----", re.DOTALL)
 
@@ -34,6 +39,7 @@ def redact(text: str) -> str:
         m = _SECRET_WORD.search(line)
         if m:
             line = line[: m.end()] + " " + REDACTED
+        line = _SSH_PUBKEY.sub(lambda m: m.group(1) + REDACTED, line)
         line = _HASH_TOKEN.sub(REDACTED, line)
         out.append(line)
     return "\n".join(out)

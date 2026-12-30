@@ -52,7 +52,7 @@ def _print_result(res: dict, as_json: bool) -> int:
     if "devices" in res:
         for d in res["devices"]:
             pin = "pinned" if d["hostkey_pinned"] else "NOT pinned"
-            print(f"{d['device']:24} {d['platform']:14} {d['role']:12} {pin}")
+            print(term_safe(f"{d['device']:24} {d['platform']:14} {d['role']:12} {pin}"))
     other = {k: v for k, v in res.items() if k in ("reachable", "exec_aliases", "aliases_acknowledged", "rule")}
     if other:
         print(json.dumps(other))
@@ -80,7 +80,7 @@ def cmd_check(args):
     inv, pol = _load(args)
     dev = inv.get(args.device)
     d = pol.check_read(args.command, dev.platform, dev.role)
-    print(f"allowed by {d.rule}: would send: {d.normalised}")
+    print(term_safe(f"allowed by {d.rule}: would send: {d.normalised}"))
     return 0
 
 
@@ -139,7 +139,7 @@ def cmd_hostkey_list(args):
     inv = Inventory.load(args.inventory)
     for n in inv.names():
         p = hostkeys.pinned(inv.devices[n])
-        print(f"{n:24} {json.dumps(p) if p else 'NOT pinned'}")
+        print(term_safe(f"{n:24} {json.dumps(p) if p else 'NOT pinned'}"))
     return 0
 
 

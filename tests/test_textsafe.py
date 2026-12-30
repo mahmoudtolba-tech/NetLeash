@@ -40,3 +40,16 @@ def test_term_safe_is_the_one_terminal_escape():
     assert all(ord(c) < 0x7f and (c >= " " or c in "\n\t") for c in s)
     assert "\x9b" not in s and "\r" not in s
     assert term_safe("a" * 50, cap=10).endswith("...[truncated]")
+
+
+def test_redact_ssh_public_keys():
+    body = "AAAAC3NzaC1lZDI1NTE5AAAAIKEYBODYforTESTSonly0123456789"
+    lines = [
+        f'set system login user ops authentication ssh-ed25519 "{body} ops@host"',
+        f"ssh-rsa {body}== comment",
+        f"ecdsa-sha2-nistp256 {body}",
+        f"ip ssh pubkey-chain username x key-hash ssh-rsa {body}",
+    ]
+    out = redact("\n".join(lines))
+    assert body not in out and out.count("<redacted>") >= 4
+    assert "ssh-ed25519" in out  # the key type stays visible
