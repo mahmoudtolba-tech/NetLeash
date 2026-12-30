@@ -169,3 +169,25 @@ def test_environment_proxies_are_ignored(monkeypatch, pinned_ops):
     assert seen == [] and len(m.requests) == 3
     proxy.shutdown()
     m.srv.shutdown()
+
+
+def test_missing_model_names_the_pull_command(pinned_ops):
+    class NotFound(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = b'{"error":{"message":"model not found"}}'
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), NotFound)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tools = Tools(pinned_ops.inv, pinned_ops.policy, ops=pinned_ops, actor="local-model")
+    try:
+        with pytest.raises(ask.AskError, match=r"model 'qwen2.5:7b' not found .*ollama pull qwen2.5:7b"):
+            ask.run("q", tools, f"http://127.0.0.1:{srv.server_port}/v1", "qwen2.5:7b", on_event=lambda m: None)
+    finally:
+        srv.shutdown()

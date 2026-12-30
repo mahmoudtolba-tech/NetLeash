@@ -41,9 +41,9 @@ async def _session(inv, pol, calls):
     params = StdioServerParameters(command=sys.executable, args=["-m", "netleash", "-i", inv, "-p", pol, "mcp"],
                                    env=env)
     async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
-        await session.initialize()
+        init = await session.initialize()
         tools = await session.list_tools()
-        out = {"tools": tools}
+        out = {"tools": tools, "init": init}
         for name, args in calls:
             res = await session.call_tool(name, args)
             out.setdefault("results", []).append((name, res))
@@ -58,6 +58,9 @@ def _text(res) -> str:
 def test_tool_list_is_exact_and_has_no_human_steps(served):
     s, inv, pol = served
     out = asyncio.run(_session(inv, pol, []))
+    from netleash import __version__
+
+    assert out["init"].serverInfo.name == "netleash" and out["init"].serverInfo.version == __version__
     names = sorted(t.name for t in out["tools"].tools)
     assert names == sorted(TOOL_NAMES)
     for forbidden in ("approve", "apply", "rollback", "clear", "creds", "hostkey", "alias", "unlock"):

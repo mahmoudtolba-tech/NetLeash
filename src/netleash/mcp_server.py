@@ -146,7 +146,10 @@ def build_server(tools: Tools):
 
     for name in ("mcp", "mcp.server", "paramiko", "netmiko"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    from . import __version__
+
     app = FastMCP("netleash", instructions=INSTRUCTIONS)
+    app._mcp_server.version = __version__  # serverInfo.version = NetLeash's, not the SDK's
     note = f" Note: {UNTRUSTED_NOTE}."
 
     @app.tool(description="List inventory devices (names, platform, role, host-key pinned)." + note)

@@ -2,7 +2,7 @@
 
 **Network automation an AI can use but cannot break your network with.**
 
-Connect Claude Code, Codex, Gemini CLI / Antigravity, Cursor or a local model to your routers and
+Connect Claude Code, Codex, Gemini CLI, Antigravity or a local model to your routers and
 switches. NetLeash is built around the safety of that connection:
 
 - **Read-only by default**, and that is the supported path: the model runs only commands your policy
@@ -24,7 +24,7 @@ See [Related work](#related-work) for close neighbours.
 ## 60-second quickstart
 
 ```bash
-pipx install netleash        # or: pip install netleash   (Python 3.11+)
+pipx install netleash        # after the PyPI release; until then: pipx install . (from a clone)
 
 cat > netleash.yaml <<'YAML'
 devices:
@@ -46,7 +46,11 @@ No OS keyring (a headless server or container)? NetLeash refuses plain-text keyr
 use `auth: env:NETLEASH_PW_CORE1` in the inventory and export that variable in the shell that runs
 NetLeash, or `auth: agent` with ssh-agent.
 
-### Claude Code
+Which clients were checked for 3.0 (qa, 2026-12-30): **RAN, connects** = installed and the
+client reported NetLeash connected; **config** = the client accepted the config, no live session;
+**docs only** = config written from the client's documentation, not run.
+
+### Claude Code: RAN, connects
 
 ```bash
 claude mcp add netleash -- netleash -i /abs/path/netleash.yaml -p /abs/path/policy.yaml mcp
@@ -64,7 +68,7 @@ Recommended `.claude/settings.json` (this **reduces accidental use**; it is not 
 }
 ```
 
-### Codex (`~/.codex/config.toml`)
+### Codex: config (`~/.codex/config.toml`)
 
 ```toml
 [mcp_servers.netleash]
@@ -72,17 +76,25 @@ command = "netleash"
 args = ["-i", "/abs/path/netleash.yaml", "-p", "/abs/path/policy.yaml", "mcp"]
 ```
 
-### Gemini CLI / Antigravity / Cursor (`mcpServers` in their settings JSON)
+### Gemini CLI: RAN, connects (`~/.gemini/settings.json`)
 
 ```json
 { "mcpServers": { "netleash": { "command": "netleash",
     "args": ["-i", "/abs/path/netleash.yaml", "-p", "/abs/path/policy.yaml", "mcp"] } } }
 ```
 
-### A local model (Ollama), no MCP client needed
+Gemini CLI only starts MCP servers in a **trusted folder**; in an untrusted one NetLeash shows as
+"Disabled".
+
+### Antigravity: docs only
+
+The same `mcpServers` block goes in `~/.gemini/config/mcp_config.json` (Manage MCP Servers, then
+View raw config).
+
+### A local model (Ollama), no MCP client needed: RAN (qwen3:4b)
 
 ```bash
-ollama pull qwen2.5:7b
+ollama pull qwen3:4b
 netleash ask "Which interfaces on core-1 are down?"
 ```
 

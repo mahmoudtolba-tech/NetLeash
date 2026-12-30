@@ -147,6 +147,8 @@ def cmd_hostkey_list(args):
 def cmd_creds_set(args):
     from . import creds, tty
 
+    creds.check_backend()  # refuse an unusable keyring BEFORE asking for the secret
+    tty.require_tty("creds set")
     secret = tty.ask_secret(f"secret for {args.target}{' (enable)' if args.enable else ''}: ", "creds set")
     again = tty.ask_secret("again: ", "creds set")
     if secret != again:
@@ -475,7 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("ask", help="ask a local model (Ollama) that can use the read-only tools")
     s.add_argument("question")
-    s.add_argument("--model", default=os.environ.get("NETLEASH_MODEL", "qwen2.5:7b"))
+    s.add_argument("--model", default=os.environ.get("NETLEASH_MODEL", "qwen3:4b"))
     s.add_argument("--url", default=os.environ.get("NETLEASH_MODEL_URL", "http://127.0.0.1:11434/v1"))
     s.add_argument("--allow-remote", action="store_true", help="allow a non-local https model URL")
     s.set_defaults(fn=cmd_ask)

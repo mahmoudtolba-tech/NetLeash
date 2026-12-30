@@ -96,6 +96,9 @@ def _post(url: str, body: dict, timeout: float) -> dict:
         with _OPENER.open(req, timeout=timeout) as r:
             return json.loads(r.read(4 * 1024 * 1024))
     except urllib.error.HTTPError as e:
+        if e.code == 404 and body.get("model"):
+            m = str(body["model"])[:80]
+            raise AskError(f"model '{m}' not found at {url} (for Ollama: `ollama pull {m}`)") from None
         raise AskError(f"the model endpoint answered HTTP {e.code}") from None
     except urllib.error.URLError as e:
         raise AskError(f"cannot reach the model at {url}: {e.reason}") from None

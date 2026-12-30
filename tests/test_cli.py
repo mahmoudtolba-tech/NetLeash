@@ -31,7 +31,36 @@ def test_human_steps_refuse_without_tty(tmp_path):
     env = {"NETLEASH_STATE_DIR": str(tmp_path / "st")}
     for args in (["creds", "set", "device:lab1"], ["alias-ok", "lab1"]):
         r = run_cli("-i", inv, *args, env_extra=env)
-        assert r.returncode == 2 and "no_tty" in r.stderr, r.stderr
+        # creds set checks the keyring backend first; either refusal is fine, a prompt is not
+        assert r.returncode == 2 and ("no_tty" in r.stderr or "[credentials]" in r.stderr), r.stderr
+
+
+def test_creds_set_refuses_bad_backend_before_asking(monkeypatch, tmp_path):
+    import keyring
+
+    from netleash import tty
+    from netleash.errors import CredentialError
+
+    class PlaintextKeyring(keyring.backend.KeyringBackend):
+        priority = 1
+
+        def get_password(self, s, u):
+            return None
+
+        def set_password(self, s, u, p):
+            raise AssertionError("must not store")
+
+        def delete_password(self, s, u):
+            pass
+
+    PlaintextKeyring.__module__ = "keyrings.alt.file"
+    keyring.set_keyring(PlaintextKeyring())
+    asked = []
+    monkeypatch.setattr(tty, "require_tty", lambda what: None)
+    monkeypatch.setattr(tty, "ask_secret", lambda p, w: asked.append(p) or "x")
+    assert main(["-i", write_inv(tmp_path), "creds", "set", "device:lab1"]) == 2
+    assert asked == []  # refused before any secret was typed
+    assert CredentialError
 
 
 def test_hostkey_pin_without_tty_or_fingerprint_refuses(tmp_path, stub):
