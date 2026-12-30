@@ -6,9 +6,9 @@ per-device deadline triggers a rollback; devices already done are rolled back to
 accepted only if the backup-vs-after-rollback diff is EMPTY; otherwise the device is marked
 `needs-human`.
 
-Automatic rollback: FRR (proven in the lab). The IOS inverse-line path is coded and tested only
-against a stub, so it runs only with --experimental-rollback. Every other platform needs the
-human to say --no-rollback.
+Automatic rollback: no platform is lab-proven yet. The inverse-line rollback (IOS, IOS-XE, FRR) is
+tested against a simulated device and runs only with --experimental-rollback. Every other
+platform needs the human to say --no-rollback.
 """
 
 from __future__ import annotations
@@ -28,8 +28,12 @@ from .plans import NeedsHuman, Plan, PlanError, PlanStore
 from .policy import FAMILY, Policy
 from .textsafe import redact
 
-ROLLBACK_PROVEN = {"frr"}
-ROLLBACK_EXPERIMENTAL = {"cisco_ios", "cisco_xe"}
+# Platforms whose automatic rollback is proven in the lab. Empty until the FRR lab can run
+# (FRR's daemons need SYS_ADMIN at start-up, which the lab container does not get).
+ROLLBACK_PROVEN: set[str] = set()
+EXPERIMENTAL_NOTE = ("EXPERIMENTAL: change and rollback are tested against a simulated device in CI; "
+                     "not yet proven on a real network OS. Read-only mode is the default and the supported path.")
+ROLLBACK_EXPERIMENTAL = {"cisco_ios", "cisco_xe", "frr"}
 DEVICE_DEADLINE = 120
 CONFIG_ERROR = r"(?im)^\s*%|unknown command|invalid input|ambiguous command|incomplete command|not allowed"
 IF_BRIEF = {"frr": "show interface brief", "cisco_ios": "show ip interface brief",

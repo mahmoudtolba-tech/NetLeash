@@ -1,0 +1,100 @@
+"""`netleash ask` against a mock OpenAI-compatible server on 127.0.0.1 (a real Ollama run is manual)."""
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+from netleash import ask
+from netleash.mcp_server import Tools
+
+from .stub_device import CANARY_PASSWORD
+
+
+class MockModel:
+    """Step 1: call get_config; step 2: call a tool that does not exist; step 3: answer."""
+
+    def __init__(self):
+        self.requests = []
+        model = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                model.requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
+                n = len(model.requests)
+                if n == 1:
+                    msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function",
+                           "function": {"name": "get_config", "arguments": json.dumps({"device": "lab1"})}}]}
+                elif n == 2:
+                    msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "c2", "type": "function",
+                           "function": {"name": "approve", "arguments": "{}"}}]}
+                else:
+                    msg = {"role": "assistant", "content": "hostname is lab1 \x1b[2J"}
+                out = json.dumps({"choices": [{"message": msg}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        self.srv = HTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.srv.server_port}/v1"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+def test_ask_loop_uses_the_same_tools_and_audit(pinned_ops, monkeypatch):
+    monkeypatch.setenv("NETLEASH_MODEL_API_KEY", "k-test")
+    m = MockModel()
+    tools = Tools(pinned_ops.inv, pinned_ops.policy, ops=pinned_ops, actor="local-model")
+    events = []
+    answer = ask.run("what is the hostname?", tools, m.url, "test-model", on_event=events.append)
+    assert answer.startswith("hostname is lab1")
+    assert m.requests[0]["path"] == "/v1/chat/completions" and m.requests[0]["auth"] == "Bearer k-test"
+    names = {t["function"]["name"] for t in m.requests[0]["body"]["tools"]}
+    assert "approve" not in names and "get_config" in names
+    tool_msgs = [x for x in m.requests[1]["body"]["messages"] if x["role"] == "tool"]
+    assert "hostname lab1" in tool_msgs[0]["content"] and CANARY_PASSWORD not in json.dumps(m.requests)
+    unknown = [x for x in m.requests[2]["body"]["messages"] if x["role"] == "tool"][-1]
+    assert "unknown_tool" in unknown["content"]
+    audit = tools.audit.tail(10)
+    assert any(e["actor"] == "local-model" and e["event"] == "tool:get_config" for e in audit)
+    m.srv.shutdown()
+
+
+@pytest.mark.parametrize("url,remote,ok", [
+    ("http://127.0.0.1:11434/v1", False, True),
+    ("http://localhost:11434/v1", False, True),
+    ("http://[::1]:11434/v1", False, True),
+    ("https://models.example/v1", False, False),
+    ("http://models.example/v1", True, False),
+    ("https://models.example/v1", True, True),
+    ("file:///etc/passwd", True, False),
+])
+def test_model_url_rules(url, remote, ok):
+    if ok:
+        assert ask.check_url(url, remote) == url
+    else:
+        with pytest.raises(ask.AskError):
+            ask.check_url(url, remote)
+
+
+def test_cli_ask_prints_safely(pinned_ops, tmp_path, capsys, monkeypatch):
+    import yaml
+
+    from netleash.cli import main
+
+    inv = tmp_path / "inv.yaml"
+    d = pinned_ops.inv.get("lab1")
+    inv.write_text(yaml.safe_dump({"devices": {"lab1": {"host": d.host, "port": d.port, "platform": d.platform,
+                                                         "role": d.role, "username": d.username, "auth": "keyring"}}}))
+    m = MockModel()
+    assert main(["-i", str(inv), "ask", "hostname?", "--url", m.url, "--model", "t"]) == 0
+    out = capsys.readouterr()
+    assert "hostname is lab1" in out.out and "\x1b" not in out.out and "\x1b" not in out.err
+    assert main(["-i", str(inv), "ask", "x", "--url", "https://models.example/v1"]) == 2
+    m.srv.shutdown()

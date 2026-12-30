@@ -233,7 +233,10 @@ def cmd_plans(args):
 
 
 def _render_plan(plan, modes, sections) -> str:
-    out = [f"PLAN {plan.id}  sha256 {plan.sha256()}",
+    from .apply import EXPERIMENTAL_NOTE
+
+    out = [EXPERIMENTAL_NOTE, "",
+           f"PLAN {plan.id}  sha256 {plan.sha256()}",
            f"proposed by: {plan.author}  at {time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(plan.created))}",
            "", "DEVICES (rollback mode):"]
     out += [f"  {d}  ({modes[d]})" for d in plan.devices]
@@ -364,6 +367,20 @@ def cmd_audit(args):
     return 0
 
 
+def cmd_ask(args):
+    from . import ask
+    from .mcp_server import Tools
+
+    url = ask.check_url(args.url, args.allow_remote)
+    print(term_safe(f"model: {args.model} at {url}"), file=sys.stderr)
+    inv, pol = _load(args)
+    tools = Tools(inv, pol, actor="local-model")
+    answer = ask.run(args.question, tools, url, args.model,
+                     on_event=lambda m: print(term_safe(m, 400), file=sys.stderr))
+    print(term_safe(answer))
+    return 0
+
+
 def cmd_backups_prune(args):
     from .apply import prune_backups
 
@@ -449,6 +466,13 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("mcp", help="run the MCP server on stdio (for Claude Code, Codex, ...)")
     s.set_defaults(fn=cmd_mcp)
 
+    s = sub.add_parser("ask", help="ask a local model (Ollama) that can use the read-only tools")
+    s.add_argument("question")
+    s.add_argument("--model", default=os.environ.get("NETLEASH_MODEL", "qwen2.5:7b"))
+    s.add_argument("--url", default=os.environ.get("NETLEASH_MODEL_URL", "http://127.0.0.1:11434/v1"))
+    s.add_argument("--allow-remote", action="store_true", help="allow a non-local https model URL")
+    s.set_defaults(fn=cmd_ask)
+
     s = sub.add_parser("plan", help="propose a change plan from a file of config lines (human)")
     s.add_argument("--device", action="append", required=True)
     s.add_argument("--lines-file", required=True)
@@ -458,7 +482,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("plans", help="list plans")
     s.set_defaults(fn=cmd_plans)
 
-    s = sub.add_parser("approve", help="review, confirm with a code, and APPLY a plan (human, terminal only)")
+    s = sub.add_parser("approve",
+                       help="EXPERIMENTAL: review, confirm with a code, and APPLY a plan (human, terminal only)")
     s.add_argument("plan_id")
     s.add_argument("--no-rollback", action="store_true", help="allow devices with no automatic rollback")
     s.add_argument("--experimental-rollback", action="store_true",

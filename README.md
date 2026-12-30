@@ -2,75 +2,195 @@
 
 **Network automation an AI can use but cannot break your network with.**
 
-> **Status: 3.0 in development (formerly NetCommander).** This branch is being rebuilt in slices.
-> What exists today is the read-only core (slice 1). The MCP server, change plans with human
-> approval, backup/rollback, the audit log and the quickstarts for Claude Code, Codex and a local
-> model arrive in the next slices. Until then this README only describes what is built and tested.
+Connect Claude Code, Codex, Gemini CLI / Antigravity, Cursor or a local model to your routers and
+switches. NetLeash is built around the safety of that connection:
 
-## What works now (slice 1)
+- **Read-only by default**, and that is the supported path: the model runs only commands your policy
+  allows, by device *name*.
+- **Changes are plans only a human can approve, in a terminal.** The model can propose; it has no
+  tool to approve, apply or roll back.
+- **Backup and automatic rollback** for changes. Change and rollback are **EXPERIMENTAL: tested
+  against a simulated device in CI; not yet proven on a real network OS** (see
+  [What is proven](#what-is-proven-and-what-is-not)).
+- **A hash-chained, tamper-evident audit log** of every tool call and every human step.
+- **Strict host keys** and **credentials the model never sees** (OS keyring, env var or ssh-agent).
+- Works across [Netmiko](https://github.com/ktbyers/netmiko) platforms for reading, and with a
+  local model through Ollama.
 
-- **Inventory by name** (`netleash.yaml`). Tools address devices only by inventory name, never by
-  raw IP or CIDR. The loader **refuses any key that looks like a credential**.
-- **Credentials** from the OS keyring (`netleash creds set device:<name>`), an `env:VAR` reference,
-  or ssh-agent. Never in files, never in output. A plain-text keyring backend is refused.
-- **Strict host keys.** NetLeash keeps its own `known_hosts` and rejects unknown or changed keys
-  *before* any password is offered. A human pins a key with `netleash hostkey pin <device>`.
-- **Policy-checked read commands** (`netleash show <device> "<command>"`):
-  - only printable ASCII; `;`, redirection characters and control characters are refused;
-  - abbreviations are normalised from a fixed table, and ambiguous ones are refused, never guessed;
-  - pipes only from a per-platform list (`| include/exclude/begin/section/count`, Junos `| match`,
-    `| display set`);
-  - a built-in floor that no policy file can lift (device shells, aliases and schedulers,
-    management-plane commands, boot/erase/reload/copy/configure, ...);
-  - an optional `policy.yaml` per role: the allow-list is the boundary, the deny list is the backstop;
-  - devices with exec aliases defined are refused until a human reviews them (`netleash alias-ok`);
-    the acceptance is bound to the exact alias list. If the account cannot read the alias list at all
-    (an error or empty reply, common for low-privilege accounts), the device is refused too; a human
-    may vouch for it with `alias-ok`, and that acceptance lapses after 7 days.
-- **Redaction.** Passwords, secrets, keys, SNMP communities and hashes are masked in all device
-  output, including `netleash config`.
-- **Untrusted-data envelope.** Device output is returned as
-  `{"untrusted": true, "source": ..., "text": ...}`, with control characters escaped and a 64 KiB cap.
-  This is a label for defence in depth, not a guarantee against prompt injection.
-- **Terminal-safe printing.** Device text printed to your terminal cannot carry escape sequences.
+> Formerly *NetCommander*. Version 3.0 is a rewrite; the old GUI and scripts are gone.
 
-## Try it (slice 1)
+See [Related work](#related-work) for close neighbours.
+
+## 60-second quickstart
 
 ```bash
-pip install .            # Python 3.10+
+pipx install netleash        # or: pip install netleash   (Python 3.11+)
+
 cat > netleash.yaml <<'YAML'
 devices:
-  r1:
+  core-1:
     host: 192.0.2.10
-    platform: cisco_ios     # cisco_ios/xe/nxos/xr, arista_eos, juniper_junos, huawei, frr
+    platform: cisco_ios        # cisco_ios/xe/nxos/xr, arista_eos, juniper_junos, huawei, frr
     role: core
     username: netops
-    auth: keyring           # keyring | env:VARNAME | agent
+    auth: keyring              # keyring | env:VARNAME | agent   (never a password in this file)
+    mgmt: {interface: GigabitEthernet0/0}   # what carries SSH; plans may never touch it
 YAML
-netleash hostkey pin r1               # check the fingerprint against the device console
-netleash creds set device:r1          # stored in your OS keyring
-netleash check r1 "sh run | inc hostname"   # dry policy check, no connection
-netleash show r1 "show ip interface brief"
-netleash config r1 --section "interface GigabitEthernet0/1"
+
+netleash hostkey pin core-1          # compare the fingerprint with the device console
+netleash creds set device:core-1     # stored in your OS keyring
+netleash show core-1 "show ip interface brief"
 ```
+
+### Claude Code
+
+```bash
+claude mcp add netleash -- netleash -i /abs/path/netleash.yaml -p /abs/path/policy.yaml mcp
+```
+
+Recommended `.claude/settings.json` (this **reduces accidental use**; it is not protection, see
+[Honest limits](#honest-limits)):
+
+```json
+{
+  "permissions": {
+    "deny": ["Bash(netleash approve:*)", "Bash(netleash rollback:*)", "Bash(netleash clear:*)",
+             "Bash(netleash hostkey:*)", "Bash(netleash creds:*)", "Bash(netleash alias-ok:*)"]
+  }
+}
+```
+
+### Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.netleash]
+command = "netleash"
+args = ["-i", "/abs/path/netleash.yaml", "-p", "/abs/path/policy.yaml", "mcp"]
+```
+
+### Gemini CLI / Antigravity / Cursor (`mcpServers` in their settings JSON)
+
+```json
+{ "mcpServers": { "netleash": { "command": "netleash",
+    "args": ["-i", "/abs/path/netleash.yaml", "-p", "/abs/path/policy.yaml", "mcp"] } } }
+```
+
+### A local model (Ollama), no MCP client needed
+
+```bash
+ollama pull qwen2.5:7b
+netleash ask "Which interfaces on core-1 are down?"
+```
+
+`ask` calls the same tools with the same redaction and audit. It talks only to `127.0.0.1` unless
+you pass `--allow-remote` with an `https://` URL (the API key, if any, comes from
+`NETLEASH_MODEL_API_KEY`).
+
+## How a change works (EXPERIMENTAL)
+
+> Tested against a simulated device in CI; not yet proven on a real network OS. Try it on lab gear first.
+
+1. The model calls `propose_change` with config lines (indented lines belong to the line above),
+   an intent and optional post-checks such as `{"command": "show ip route", "expect": "10\\.9\\.9\\.0"}`.
+   Every line is checked against the policy. Nothing is sent to a device.
+2. You run `netleash approve <plan-id>` in a terminal. It reads the plan once, checks its hash and
+   shows the exact numbered lines, the post-checks, the current (redacted) config they touch, and
+   the model's description last, labelled "not checked". You type a fresh 6-character code shown
+   only there (valid 2 minutes, 3 tries).
+3. NetLeash backs up the running config, applies the lines, runs the post-checks and shows the
+   real diff. Any error, SSH drop, failed post-check or timeout rolls back that device and every
+   device already done. A rollback counts only if the running config then **equals the backup**;
+   otherwise the device is marked `needs-human` and gets no new plans until `netleash clear`.
+
+Backups are 0600 files under `~/.local/state/netleash/backups` and **contain secrets**; they are
+never shown to the model. `netleash backups prune` keeps 30 days. NetLeash does not save the
+running config to startup; you do that when you are happy.
+
+## What the model can and cannot do
+
+| MCP tool | What it does |
+|---|---|
+| `list_devices` | names, platform, role, host key pinned (no IPs unless the policy says `expose_hosts: true`) |
+| `device_facts` | TCP reachability, redacted version, alias status |
+| `run_show`, `run_show_many` | policy-checked read commands, output redacted and wrapped as untrusted data |
+| `get_config` | redacted running config, optionally one section |
+| `propose_change`, `plan_status`, `list_plans` | plans and their results |
+| `audit_tail` | the last audit entries |
+
+**There is no tool** to approve, apply, roll back, read credentials, reach a raw IP or CIDR, or
+edit the inventory or policy. A test asserts the exact tool list.
+
+### The command policy
+
+Order: shape checks (printable ASCII only; `;`, `?`, redirection and control characters refused)
+→ abbreviations expanded from a fixed table, ambiguous ones refused → pipes only from a per-platform
+list (`| include/exclude/begin/section/count`, Junos `| match`, `| display set`) → a **built-in floor
+no policy can lift** (device shells, aliases and schedulers, management-plane, boot/erase/reload,
+copy, configure, ...) → your `deny` list → your per-role allow-lists. The allow-list is the
+boundary; the deny list is the backstop. A device with exec aliases is refused until you review
+them (`netleash alias-ok`). Plans that touch the management interface, VRF or ACL, or any vty, are
+refused.
+
+```yaml
+# policy.yaml
+roles:
+  core:
+    read_allow:   ['show (version|ip route.*|ip interface brief|interfaces.*|running-config.*)']
+    config_allow: ['ip route [0-9./ ]+', 'interface Loopback\d+', 'description [ -~]{1,80}']
+deny: ['show tech-support']
+```
+
+## What is proven, and what is not
+
+- **Read-only mode is the default and the supported path.** It is tested against a simulated
+  IOS-style device (a test SSH server).
+- **Change and rollback are EXPERIMENTAL: tested against a simulated device in CI; not yet proven
+  on a real network OS.** On that simulated device the running config after rollback equals the
+  backup. `approve` therefore needs `--experimental-rollback` (inverse-line rollback for Cisco
+  IOS/IOS-XE and FRR) or, on any platform, `--no-rollback`.
+- Change plans support IOS-style CLIs (IOS, FRR) in 3.0. Reading works for the listed platforms,
+  but tests cover a simulated IOS device only.
+- Prompt-injection text in device output is returned inside an `untrusted` envelope. That is a
+  label for defence in depth, **not a guarantee**.
 
 ## Honest limits
 
-- Platform support is through [Netmiko](https://github.com/ktbyers/netmiko). Slice 1 is tested against
-  an IOS-like test server; other platforms are untested until the lab slice.
-- If an AI also has an unrestricted shell as your OS user, no tool running as that user can fully
-  stop it from acting like you. The human-only steps are meant for MCP-only clients; the full
-  guidance comes with the MCP slice.
+- **If an AI also has an unrestricted shell as your OS user** (Claude Code's Bash, Codex exec), no
+  tool running as that user can fully stop it from acting like you: it can open its own terminal
+  and read the approval code. The deny rules above only reduce accidental use (`env`, `sh -c`, or
+  `python -m` get round them). **The strong setup is an MCP client profile with no shell tool.**
+- The audit log is tamper-*evident*, not tamper-proof: anyone with your account can rewrite the
+  whole chain. `netleash audit head` prints the head hash so you can note it elsewhere;
+  `netleash audit verify` checks the chain.
+- A low-privilege account that cannot read a device's alias list makes that device refused until
+  you vouch for it with `alias-ok`; that acceptance lapses after 7 days.
+- Redaction masks lines after words like `password`, `secret`, `key`, `community` and hashes; it errs
+  wide and may hide harmless text.
+
+## Related work
+
+Described from each project's own README, as of our survey on 2026-12-30:
+
+- [rustjunosmcp](https://github.com/mechubsec/rustjunosmcp): Junos only; read-only by default,
+  per-device allow and deny lists, human approval the model cannot give itself, automatic rollback
+  through Junos `commit confirmed`, strict host keys. If you only run Junos, look at it.
+- [netmiko_mcp](https://github.com/ktbyers/netmiko_mcp) (by Netmiko's author): read-only by default,
+  global allow and deny lists.
+- [cisco-pyats-mcp-network-automation](https://github.com/CiscoDevNet/cisco-pyats-mcp-network-automation)
+  (Cisco DevNet): read-only by default, global allow and deny lists, strict host keys.
+- [junos-mcp-server](https://github.com/Juniper/junos-mcp-server) (Juniper): an MCP server for Junos devices.
 
 ## Development
 
 ```bash
 pip install --require-hashes --no-deps -r requirements/ci.lock && pip install --no-deps --no-build-isolation .
 ruff check src tests && pytest -q
+pytest -m lab -q     # FRR container lab (see below), not run in CI
 ```
 
-Tests run against a local paramiko test server on 127.0.0.1; nothing touches a real device.
+Tests use a simulated SSH device on 127.0.0.1; nothing touches a real network. The FRR container lab
+(`-m lab`, opt-in) needs SYS_ADMIN for FRR's daemons; run it at your own choice (see `tests/test_lab_frr.py`).
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](https://github.com/mahmoudtolba-tech/NetLeash/blob/main/LICENSE).

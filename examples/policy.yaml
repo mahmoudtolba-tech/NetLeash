@@ -1,0 +1,18 @@
+# Example policy. The built-in floor (shells, aliases, management plane, reload/erase/copy/
+# configure, ...) always applies and cannot be lifted here.
+roles:
+  core:
+    read_allow:
+      - 'show (version|ip route.*|ip interface brief|interfaces.*|running-config.*|logging.*)'
+    config_allow:
+      - 'interface Loopback\d+'
+      - 'description [ -~]{1,80}'
+      - 'ip address [0-9. ]+'
+  edge:
+    read_allow: ['show .*']
+    config_allow:
+      - 'ip route [0-9./]+ (Null0|[0-9.]+)'
+      - 'no ip route [0-9./]+ (Null0|[0-9.]+)'
+deny:
+  - 'show tech-support'
+expose_hosts: false

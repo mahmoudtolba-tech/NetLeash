@@ -90,3 +90,13 @@ def test_no_legacy_or_secret_files_in_repo_or_wheel(tmp_path):
     assert not [n for n in names if (n.endswith((".txt", ".pem", ".key", ".cfg")) and ".dist-info/" not in n)
                 or "tests/" in n
                 or "CANARY" in n], names
+
+
+def test_examples_load():
+    from netleash.inventory import Inventory
+    from netleash.policy import Policy
+
+    inv = Inventory.load(ROOT / "examples" / "netleash.yaml")
+    pol = Policy.load(ROOT / "examples" / "policy.yaml")
+    assert pol.check_read("show ip interface brief", "cisco_ios", inv.get("core-1").role).allowed
+    assert pol.check_config_line("ip route 10.1.0.0/24 Null0", "frr", "edge").allowed

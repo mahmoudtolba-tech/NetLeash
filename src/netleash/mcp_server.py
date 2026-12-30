@@ -27,7 +27,8 @@ INSTRUCTIONS = (
     "NetLeash gives read-only, policy-checked access to network devices by inventory name. "
     f"Every {UNTRUSTED_NOTE}. Changes can only be PROPOSED (propose_change); a human approves "
     "and applies them in a terminal with `netleash approve <plan-id>`. You cannot approve, apply or "
-    "roll back. Refusals name the rule that refused; do not try to work around them."
+    "roll back. Change and rollback are EXPERIMENTAL (tested against a simulated device; not yet proven on "
+    "a real network OS). Refusals name the rule that refused; do not try to work around them."
 )
 
 
