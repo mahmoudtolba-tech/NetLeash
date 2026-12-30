@@ -1,15 +1,19 @@
-"""FRR lab (real FRR + OpenSSH in a local container). Marked `lab`: never runs in CI.
+"""FRR lab (real FRR + OpenSSH in one disposable local container). OPT-IN, never in CI.
 
-Run locally:  pytest -m lab -q -rf
-Container limits (agreed with security 12-30): locally built digest-pinned image; an --internal
-docker network (no outbound path) reached from the host on the container's bridge IP, nothing
-published; --rm; no --privileged/host net/pid/mounts; --cap-drop ALL plus only LAB_CAPS;
-no-new-privileges; default seccomp/AppArmor. The lab password is a per-run canary.
-The network is removed after the run; the image tag is ours only (rmi by tag, never prune).
+It NEEDS SYS_ADMIN (FRR's daemons ask for it at start-up), so it runs only at your own choice:
+
+    NETLEASH_LAB_I_ACCEPT_SYS_ADMIN=1 pytest -m lab -q -rf
+
+Every guard is in tests/lab/guard.py (with its reasons) and enforced here: the container is started
+only through guard.run_args(), then `docker inspect` is checked by guard.check_container() and the
+container is removed before any test talks to it if a single guard does not hold.
+The lab password is a per-run canary. The network is removed after the run; the image tag is ours
+only (rmi by tag, never prune).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import secrets
@@ -22,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from netleash import cfgdiff, hostkeys, tty
+from netleash.apply import ROLLBACK_PROVEN
 from netleash.cli import main
 from netleash.inventory import Inventory
 from netleash.mcp_server import Tools
@@ -34,11 +39,9 @@ pytestmark = pytest.mark.lab
 LAB_DIR = Path(__file__).parent / "lab"
 IMAGE = "netleash-lab-frr:test"
 NETWORK = "netleash-lab"
-# sshd privilege separation and FRR dropping to the frr user (all in Docker's default set), OK'd by
-# security 12-30. No NET_ADMIN (no zebra: nothing programs routes), no DAC_OVERRIDE (lab files 0644).
-# The lab runs mgmtd + staticd only, so it proves config-level rollback of FRR static-route
-# configuration; interface and routing-protocol config are NOT lab-proven.
-LAB_CAPS = ["SETUID", "SETGID", "CHOWN", "FOWNER", "SYS_CHROOT", "KILL"]
+_spec = importlib.util.spec_from_file_location("lab_guard", LAB_DIR / "guard.py")
+guard = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(guard)
 
 POLICY = {"roles": {"lab": {
     "read_allow": [r"show .*"],
@@ -52,6 +55,8 @@ def _docker(*args, check=True, **kw):
 
 @pytest.fixture(scope="module")
 def frr(tmp_path_factory):
+    if os.environ.get("NETLEASH_LAB_I_ACCEPT_SYS_ADMIN") != "1":
+        pytest.skip("the FRR lab needs SYS_ADMIN; set NETLEASH_LAB_I_ACCEPT_SYS_ADMIN=1 to run it")
     if not shutil.which("docker"):
         pytest.skip("docker not available")
     if _docker("image", "inspect", IMAGE, check=False).returncode != 0:
@@ -60,13 +65,14 @@ def frr(tmp_path_factory):
         _docker("network", "create", "--internal", NETWORK)
     password = "CANARY-FRR-LAB-" + secrets.token_hex(8)
     name = "netleash-lab-" + secrets.token_hex(4)
-    cmd = ["run", "-d", "--rm", "--name", name, "--network", NETWORK,
-           "--cap-drop", "ALL", *sum((["--cap-add", c] for c in LAB_CAPS), []),
-           "--security-opt", "no-new-privileges", "--sysctl", "net.ipv4.ip_forward=1",
-           "--pids-limit", "256", "--memory", "512m", "-e", f"LAB_PASSWORD={password}", IMAGE]
-    _docker(*cmd)
+    _docker(*guard.run_args(name, NETWORK, IMAGE, password))
     try:
-        ip = _docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name).stdout.strip()
+        info = json.loads(_docker("inspect", name).stdout)[0]
+        net = json.loads(_docker("network", "inspect", NETWORK).stdout)[0]
+        problems = guard.check_container(info, net)
+        if problems:
+            pytest.fail("lab guards do not hold; container removed: " + "; ".join(problems))
+        ip = info["NetworkSettings"]["Networks"][NETWORK]["IPAddress"]
         deadline = time.time() + 60
         while time.time() < deadline:
             logs = _docker("logs", name, check=False)
@@ -118,7 +124,8 @@ def _running(lab) -> str:
 
 
 def _approve(lab, pid):
-    return main(["-i", lab["inv_path"], "-p", lab["pol_path"], "approve", pid, "--device-timeout", "60"])
+    return main(["-i", lab["inv_path"], "-p", lab["pol_path"], "approve", pid, "--device-timeout", "60",
+                 *([] if "frr" in ROLLBACK_PROVEN else ["--experimental-rollback"])])
 
 
 def test_read_and_redaction(lab):
@@ -138,7 +145,7 @@ def test_apply_and_real_diff(lab):
     assert st["state"] == "applied"
     assert "+ ip route 10.60.0.0/24 Null0" in st["results"][0]["diff"]["text"]
     # put it back for the next tests (human rollback path)
-    assert main(["-i", lab["inv_path"], "-p", lab["pol_path"], "rollback", pid]) == 0
+    assert main(["-i", lab["inv_path"], "-p", lab["pol_path"], "rollback", pid, "--experimental-rollback"]) == 0
     assert cfgdiff.diff(before, _running(lab)) == []
 
 
