@@ -63,6 +63,8 @@ def test_ask_loop_uses_the_same_tools_and_audit(pinned_ops, monkeypatch):
     assert "unknown_tool" in unknown["content"]
     audit = tools.audit.tail(10)
     assert any(e["actor"] == "local-model" and e["event"] == "tool:get_config" for e in audit)
+    refused = [e for e in audit if e["event"] == "tool:refused"]
+    assert refused and refused[-1]["args"] == {"tool": "approve", "why": "unknown tool"}
     m.srv.shutdown()
 
 

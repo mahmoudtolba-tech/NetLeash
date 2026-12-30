@@ -126,15 +126,21 @@ def run(question: str, tools: Tools, url: str, model: str, on_event=print, timeo
                     raise ValueError
             except ValueError:
                 result = {"ok": False, "error": "input", "message": "arguments must be a JSON object"}
+                tools.audit.append(tools.actor, "tool:refused", {"tool": str(name)[:64], "why": "bad arguments"},
+                                   result)
             else:
                 if name not in {n for n, *_ in TOOL_SCHEMAS}:
                     result = {"ok": False, "error": "unknown_tool", "message": f"no tool {str(name)[:40]}"}
+                    tools.audit.append(tools.actor, "tool:refused", {"tool": str(name)[:64], "why": "unknown tool"},
+                                       result)
                 else:
                     on_event(f"[tool] {name} {json.dumps(args)[:300]}")
                     try:
                         result = getattr(tools, name)(**args)
                     except TypeError:
                         result = {"ok": False, "error": "input", "message": "wrong arguments for this tool"}
+                        tools.audit.append(tools.actor, "tool:refused", {"tool": name, "why": "wrong arguments"},
+                                           result)
             text = json.dumps(result)
             if len(text) > MAX_RESULT_CHARS:
                 text = text[:MAX_RESULT_CHARS] + "...[truncated]"
