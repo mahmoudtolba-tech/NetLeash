@@ -53,6 +53,12 @@ VOCAB = {
         configuration ssh exec memory clear end exit hostname description shutdown router network
         neighbor remote-as redistribute static loopback include exclude begin section count
         tech-support history session aliases cli
+        address area mask secondary mtu speed duplex encapsulation dot1q switchport mode access trunk
+        allowed native passive-interface router-id prefix-list route-map permit deny match set metric
+        cost bandwidth unnumbered helper-address nat inside outside name state active priority
+        preempt timers hello-interval dead-interval authentication maximum-paths distance
+        default-information originate connected subnet le ge seq address-family unicast ipv4 activate
+        update-source next-hop-self soft keepalive
     """.split(),
     "junos": """
         show configuration interfaces terse route bgp ospf isis summary neighbor system version

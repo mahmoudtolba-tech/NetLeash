@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 from . import __version__
 from .errors import NetLeashError
@@ -188,6 +189,196 @@ def cmd_alias_ok(args):
     return 0
 
 
+# ---------------------------------------------------------------------------- S2: plans and approval
+def _applier(args):
+    from .apply import DEVICE_DEADLINE, Applier
+    from .ops import Ops
+    from .plans import PlanStore
+
+    inv, pol = _load(args)
+    deadline = getattr(args, "device_timeout", None) or DEVICE_DEADLINE
+    ops = Ops(inv, pol, timeout=min(20, deadline))
+    return inv, pol, ops, Applier(inv, pol, ops, PlanStore(), deadline=deadline)
+
+
+def cmd_mcp(args):
+    from .mcp_server import serve
+
+    serve(args.inventory, args.policy)
+    return 0
+
+
+def cmd_plan(args):
+    """A human proposes a plan from a file of config lines (same checks as the model's propose_change)."""
+    from .mcp_server import Tools
+
+    inv, pol = _load(args)
+    with open(args.lines_file, encoding="utf-8") as f:
+        lines = [ln.rstrip("\n") for ln in f if ln.strip()]
+    res = Tools(inv, pol, actor="human").propose_change(args.device, lines, args.intent)
+    if not res["ok"]:
+        print(term_safe(f"refused [{res.get('rule') or res['error']}]: {res['message']}"), file=sys.stderr)
+        return 2
+    print(term_safe(f"plan {res['plan_id']} proposed; approve with: netleash approve {res['plan_id']}"))
+    return 0
+
+
+def cmd_plans(args):
+    from .plans import PlanStore
+
+    store = PlanStore()
+    for pid in store.list():
+        print(term_safe(f"{pid}  {store.current_state(pid)['state']}"))
+    return 0
+
+
+def _render_plan(plan, modes, sections) -> str:
+    out = [f"PLAN {plan.id}  sha256 {plan.sha256()}",
+           f"proposed by: {plan.author}  at {time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(plan.created))}",
+           "", "DEVICES (rollback mode):"]
+    out += [f"  {d}  ({modes[d]})" for d in plan.devices]
+    out += ["", "CONFIG LINES - exactly what will be sent, in this order:"]
+    out += [f"  {i:3}  {ln}" for i, ln in enumerate(plan.lines, 1)]
+    if plan.post_checks:
+        out += ["", "POST-CHECKS (a failure rolls back):"]
+        out += [f"  {pc.command}   must match /{pc.expect}/" for pc in plan.post_checks]
+    out += ["", "POLICY: every line passed the floor, the deny list and the role's config allow-list."]
+    for d, text in sections.items():
+        out += ["", f"CURRENT CONFIG on {d} (redacted, sections the plan touches):"]
+        out += ["  " + x for x in text.splitlines()]
+    out += ["", "THE AI'S DESCRIPTION (not checked; the lines above are what counts):", "  " + plan.intent]
+    return "\n".join(term_safe(x) for x in out)
+
+
+def cmd_approve(args):
+    from . import tty
+    from .audit import AuditLog
+    from .errors import PolicyRefused
+    from .plans import PlanError
+
+    tty.require_tty("approve")
+    audit = AuditLog()
+    inv, pol, ops, applier = _applier(args)
+    plan = applier.store.load_verified(args.plan_id)  # read ONCE; shown and applied from memory (H3)
+    st = applier.store.current_state(plan.id)
+    if st["state"] != "proposed":
+        raise PlanError(f"plan {plan.id} is {st['state']}, not proposed")
+    try:
+        modes = applier.preflight(plan, args.experimental_rollback, args.no_rollback)
+    except (PolicyRefused, PlanError) as e:
+        audit.append("human", "approve:refused", {"plan": plan.id, "sha256": plan.sha256()}, {"error": str(e)})
+        raise
+    print(_render_plan(plan, modes, applier.current_sections(plan)))
+    print()
+
+    def log_try(ok, reason):
+        audit.append("human", "approve:code", {"plan": plan.id, "ok": ok, "reason": reason})
+
+    if not tty.challenge(f"approve plan {plan.id}", on_attempt=log_try):
+        print("not approved")
+        return 1
+    audit.append("human", "approve:apply", {"plan": plan.id, "sha256": plan.sha256(), "modes": modes})
+    state, results = applier.apply(plan, modes)
+    for r in results:
+        print(term_safe(f"=== {r.device}: applied={r.applied} rollback={r.rollback}"
+                        + (f" error={r.error}: {r.message}" if r.error else "")))
+        for ln in r.diff:
+            print("  " + term_safe(ln))
+        if r.rollback_diff:
+            print("  remaining differences after rollback:")
+            for ln in r.rollback_diff:
+                print("  " + term_safe(ln))
+    audit.append("human", f"approve:{state}", {"plan": plan.id},
+                 {"state": state, "devices": [(r.device, r.rollback) for r in results]})
+    print(term_safe(f"plan {plan.id}: {state}"))
+    return {"applied": 0, "rolled_back": 3}.get(state, 4)
+
+
+def cmd_rollback(args):
+    """Human: return the devices of an APPLIED plan to the backups taken just before it."""
+    from pathlib import Path
+
+    from . import tty
+    from .apply import DeviceResult, public_result, rollback_mode
+    from .audit import AuditLog
+    from .plans import PlanError
+
+    tty.require_tty("rollback")
+    audit = AuditLog()
+    inv, pol, ops, applier = _applier(args)
+    plan = applier.store.load_verified(args.plan_id)
+    st = applier.store.state(plan.id)
+    if st["state"] != "applied":
+        raise PlanError(f"plan {plan.id} is {st['state']}; only an applied plan can be rolled back")
+    modes = {d: rollback_mode(inv.get(d), args.experimental_rollback, False) for d in plan.devices}
+    print(term_safe(f"Roll back plan {plan.id} on {', '.join(plan.devices)} to the backups taken before it."))
+    if not tty.challenge(f"rollback plan {plan.id}",
+                         on_attempt=lambda ok, why: audit.append("human", "rollback:code",
+                                                                 {"plan": plan.id, "ok": ok, "reason": why})):
+        print("not rolled back")
+        return 1
+    results = []
+    for d in reversed(plan.devices):
+        r = DeviceResult(d)
+        backup = Path(st["backups"][d]).read_text()
+        applier._rollback_one(inv.get(d), backup, modes[d], r)
+        results.append(r)
+        print(term_safe(f"=== {d}: rollback {r.rollback}"))
+    state = "rolled_back" if all(r.rollback == "ok" for r in results) else "failed"
+    applier.store.set_state(plan.id, state, results=[public_result(r) for r in results])
+    audit.append("human", f"rollback:{state}", {"plan": plan.id})
+    return 0 if state == "rolled_back" else 4
+
+
+def cmd_clear(args):
+    from . import tty
+    from .audit import AuditLog
+    from .plans import NeedsHuman
+
+    tty.require_tty("clear")
+    inv, _ = _load(args)
+    dev = inv.get(args.device)
+    if tty.ask(term_safe(f"Type {dev.name} to confirm you checked the device by hand: "), "clear").strip() != dev.name:
+        print("not cleared")
+        return 1
+    found = NeedsHuman().clear(dev.name)
+    AuditLog().append("human", "clear", {"device": dev.name, "was_marked": found})
+    print(term_safe(f"{dev.name}: {'cleared' if found else 'was not marked'}"))
+    return 0
+
+
+def cmd_audit(args):
+    from .audit import AuditLog
+
+    log = AuditLog()
+    if args.sub == "verify":
+        ok, n, msg = log.verify()
+        print(term_safe(msg))
+        return 0 if ok else 5
+    if args.sub == "head":
+        print(log.head())
+        return 0
+    for e in log.tail(args.n):
+        print(term_safe(json.dumps({k: e.get(k) for k in ("seq", "time", "actor", "event", "args")},
+                                   sort_keys=True)))
+    return 0
+
+
+def cmd_backups_prune(args):
+    from .apply import prune_backups
+
+    n = prune_backups(args.days)
+    print(f"removed {n} backup(s) older than {args.days} days (backups contain secrets)")
+    return 0
+
+
+def _timeout_arg(v: str) -> int:
+    n = int(v)
+    if not 10 <= n <= 600:
+        raise argparse.ArgumentTypeError("must be 10-600 seconds")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="netleash", description="Network automation an AI can use but "
                                 "cannot break your network with.")
@@ -254,6 +445,48 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("alias-ok", help="review and accept a device's exec aliases (human)")
     s.add_argument("device")
     s.set_defaults(fn=cmd_alias_ok)
+
+    s = sub.add_parser("mcp", help="run the MCP server on stdio (for Claude Code, Codex, ...)")
+    s.set_defaults(fn=cmd_mcp)
+
+    s = sub.add_parser("plan", help="propose a change plan from a file of config lines (human)")
+    s.add_argument("--device", action="append", required=True)
+    s.add_argument("--lines-file", required=True)
+    s.add_argument("--intent", required=True)
+    s.set_defaults(fn=cmd_plan)
+
+    s = sub.add_parser("plans", help="list plans")
+    s.set_defaults(fn=cmd_plans)
+
+    s = sub.add_parser("approve", help="review, confirm with a code, and APPLY a plan (human, terminal only)")
+    s.add_argument("plan_id")
+    s.add_argument("--no-rollback", action="store_true", help="allow devices with no automatic rollback")
+    s.add_argument("--experimental-rollback", action="store_true",
+                   help="use the IOS inverse-line rollback (tested only against a stub)")
+    s.add_argument("--device-timeout", type=_timeout_arg, default=None,
+                   help="seconds per device before it counts as failed and is rolled back (10-600, default 120)")
+    s.set_defaults(fn=cmd_approve)
+
+    s = sub.add_parser("rollback", help="return an applied plan's devices to their backups (human)")
+    s.add_argument("plan_id")
+    s.add_argument("--experimental-rollback", action="store_true")
+    s.set_defaults(fn=cmd_rollback)
+
+    s = sub.add_parser("clear", help="clear a device's needs-human mark after checking it by hand (human)")
+    s.add_argument("device")
+    s.set_defaults(fn=cmd_clear)
+
+    au = sub.add_parser("audit", help="audit log").add_subparsers(dest="sub", required=True)
+    au.add_parser("verify").set_defaults(fn=cmd_audit)
+    au.add_parser("head").set_defaults(fn=cmd_audit)
+    s = au.add_parser("tail")
+    s.add_argument("-n", type=int, default=20)
+    s.set_defaults(fn=cmd_audit)
+
+    bk = sub.add_parser("backups", help="config backups (contain secrets)").add_subparsers(dest="sub", required=True)
+    s = bk.add_parser("prune")
+    s.add_argument("--days", type=int, default=30)
+    s.set_defaults(fn=cmd_backups_prune)
     return p
 
 

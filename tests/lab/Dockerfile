@@ -1,0 +1,17 @@
+# NetLeash FRR lab target: FRR (vtysh as the login shell) + OpenSSH. Test-only.
+# Base pinned by digest (debian:trixie-slim, 2026-12-18).
+FROM debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends frr openssh-server \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -m -s /usr/bin/vtysh -G frrvty netops \
+ && mkdir -p /run/sshd \
+ && sed -i 's/^zebra=.*/zebra=yes/; s/^staticd=.*/staticd=yes/; s/^ospfd=.*/ospfd=yes/' /etc/frr/daemons \
+ && printf 'service integrated-vtysh-config\n' > /etc/frr/vtysh.conf \
+ && printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication no\nUsePAM no\nPermitRootLogin no\nAllowUsers netops\n' > /etc/ssh/sshd_config.d/lab.conf
+COPY frr.conf /etc/frr/frr.conf
+COPY entrypoint.sh /entrypoint.sh
+# 0644 (no secrets in the lab config) so root needs no DAC_OVERRIDE to read it.
+RUN chown frr:frr /etc/frr/frr.conf && chmod 644 /etc/frr/frr.conf && chmod 755 /entrypoint.sh
+EXPOSE 22
+ENTRYPOINT ["/entrypoint.sh"]

@@ -46,7 +46,9 @@ PLATFORMS = {
 }
 
 MAX_CIDR_HOSTS = 256
-DEVICE_KEYS = {"host", "port", "platform", "role", "username", "auth", "enable", "description"}
+DEVICE_KEYS = {"host", "port", "platform", "role", "username", "auth", "enable", "description", "mgmt"}
+MGMT_KEYS = {"interface", "vrf", "acls"}
+IFNAME_RE = re.compile(r"^[A-Za-z0-9/._:-]{1,64}$")
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,10 @@ class Device:
     auth: str
     enable: str | None = None
     description: str = ""
+    # What carries NetLeash's own SSH session; change plans may never touch these.
+    mgmt_interface: str | None = None
+    mgmt_vrf: str | None = None
+    mgmt_acls: tuple[str, ...] = ()
 
     @property
     def netmiko_type(self) -> str:
@@ -116,7 +122,16 @@ def _parse_device(name: str, d: dict) -> Device:
     if enable is not None:
         enable = _auth_ok(str(enable), "enable", name, allow_agent=False)
     description = str(d.get("description", ""))[:200]
-    return Device(name, host, port, platform, role, username, auth, enable, description)
+    mgmt = d.get("mgmt") or {}
+    if not isinstance(mgmt, dict) or set(mgmt) - MGMT_KEYS:
+        raise ConfigError(f"device {name}: mgmt may only have {sorted(MGMT_KEYS)}")
+    mi, mv = mgmt.get("interface"), mgmt.get("vrf")
+    acls = mgmt.get("acls") or []
+    for v in [x for x in (mi, mv) if x is not None] + list(acls):
+        if not isinstance(v, str) or not IFNAME_RE.match(v):
+            raise ConfigError(f"device {name}: mgmt names must match [A-Za-z0-9/._:-]{{1,64}}")
+    return Device(name, host, port, platform, role, username, auth, enable, description,
+                  mi, mv, tuple(acls))
 
 
 class Inventory:
