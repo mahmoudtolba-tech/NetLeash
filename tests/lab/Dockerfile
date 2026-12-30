@@ -11,7 +11,9 @@ RUN apt-get update \
  && printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication no\nUsePAM no\nPermitRootLogin no\nAllowUsers netops\n' > /etc/ssh/sshd_config.d/lab.conf
 COPY frr.conf /etc/frr/frr.conf
 COPY entrypoint.sh /entrypoint.sh
-# 0644 (no secrets in the lab config) so root needs no DAC_OVERRIDE to read it.
-RUN chown frr:frr /etc/frr/frr.conf && chmod 644 /etc/frr/frr.conf && chmod 755 /entrypoint.sh
+# Lab only: /etc/frr 0755 and its files 0644 (no secrets in the lab config), so root inside the
+# container needs no DAC_OVERRIDE (security 12-30: try without it first).
+RUN chown frr:frr /etc/frr/frr.conf && chmod 755 /etc/frr && chmod 644 /etc/frr/*.conf /etc/frr/daemons \
+ && chmod 755 /entrypoint.sh
 EXPOSE 22
 ENTRYPOINT ["/entrypoint.sh"]
