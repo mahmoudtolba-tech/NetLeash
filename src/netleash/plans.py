@@ -174,6 +174,19 @@ class PlanStore:
         self._write_state(pid, st)
         return st
 
+    def transition(self, pid: str, expected: str, new: str) -> dict:
+        """Locked compare-and-set: move from `expected` to `new` or raise (no two approvals race)."""
+        import fcntl
+
+        lock = self.root / f"{pid}.lock"
+        private_file(lock)
+        with open(lock, "r+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            st = self.current_state(pid)
+            if st["state"] != expected:
+                raise PlanError(f"plan {pid} is {st['state']}, not {expected}", code="plan_state")
+            return self.set_state(pid, new)
+
     def current_state(self, pid: str) -> dict:
         st = self.state(pid)
         if st["state"] == "proposed":

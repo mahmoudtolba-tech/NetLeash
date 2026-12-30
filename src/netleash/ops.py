@@ -229,6 +229,10 @@ class Ops:
             out["rule"] = e.rule
         return out
 
+    def _unexpected(self, device, e: Exception) -> dict:
+        return {"device": str(device)[:64], "ok": False, "error": "ssh_error",
+                "message": f"{str(device)[:64]}: unexpected {type(e).__name__} while talking to the device"}
+
     def _session(self, dev: Device):
         return _connect(dev, self.creds_for(dev), self.known_hosts, self.timeout)
 
@@ -293,6 +297,8 @@ class Ops:
             return res
         except NetLeashError as e:
             return self._refusal(device, e)
+        except Exception as e:  # never hand raw library/device text to a caller
+            return self._unexpected(device, e)
 
     def run_show(self, device: str, command: str) -> dict:
         try:
@@ -305,6 +311,8 @@ class Ops:
                     "output": untrusted(f"{dev.name}:{decision.normalised}", redact(raw))}
         except NetLeashError as e:
             return self._refusal(device, e)
+        except Exception as e:  # never hand raw library/device text to a caller
+            return self._unexpected(device, e)
 
     def run_show_many(self, devices: list[str], command: str) -> dict:
         if not isinstance(devices, list) or not devices:
@@ -330,3 +338,5 @@ class Ops:
                     "config": untrusted(f"{dev.name}:running-config", cfg)}
         except NetLeashError as e:
             return self._refusal(device, e)
+        except Exception as e:  # never hand raw library/device text to a caller
+            return self._unexpected(device, e)

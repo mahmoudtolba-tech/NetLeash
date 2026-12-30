@@ -128,15 +128,17 @@ list (`| include/exclude/begin/section/count`, Junos `| match`, `| display set`)
 no policy can lift** (device shells, aliases and schedulers, management-plane, boot/erase/reload,
 copy, configure, ...) → your `deny` list → your per-role allow-lists. The allow-list is the
 boundary; the deny list is the backstop. A device with exec aliases is refused until you review
-them (`netleash alias-ok`). Plans that touch the management interface, VRF or ACL, or any vty, are
-refused.
+them (`netleash alias-ok`). Plans that could cut NetLeash's own SSH session are refused: the
+management interface, VRF or ACL, any vty, `ip routing` on/off, default routes, and routes whose
+prefix contains the address NetLeash connects from (set `mgmt: {out_of_band: true}` only if devices
+are reached over a separate management network that no plan's routes can affect).
 
 ```yaml
 # policy.yaml
 roles:
   core:
     read_allow:   ['show (version|ip route.*|ip interface brief|interfaces.*|running-config.*)']
-    config_allow: ['ip route [0-9./ ]+', 'interface Loopback\d+', 'description [ -~]{1,80}']
+    config_allow: ['interface Loopback\d+', 'description [ -~]{1,80}']
 deny: ['show tech-support']
 ```
 
@@ -164,6 +166,9 @@ deny: ['show tech-support']
   `netleash audit verify` checks the chain.
 - A low-privilege account that cannot read a device's alias list makes that device refused until
   you vouch for it with `alias-ok`; that acceptance lapses after 7 days.
+- The management guard judges routes by the address NetLeash connects **from**. Behind NAT the
+  device may see another address; routes to that one are not caught. If NetLeash cannot read its
+  own address, every route change is refused.
 - Redaction masks lines after words like `password`, `secret`, `key`, `community` and hashes; it errs
   wide and may hide harmless text.
 

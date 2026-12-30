@@ -11,8 +11,10 @@ roles:
   edge:
     read_allow: ['show .*']
     config_allow:
-      - 'ip route [0-9./]+ (Null0|[0-9.]+)'
-      - 'no ip route [0-9./]+ (Null0|[0-9.]+)'
+      # Routes are allowed here, but the management guard still refuses default routes and
+      # routes covering the address NetLeash connects from.
+      - 'ip route [0-9./]+ Null0'
+      - 'no ip route [0-9./]+ Null0'
 deny:
   - 'show tech-support'
 expose_hosts: false

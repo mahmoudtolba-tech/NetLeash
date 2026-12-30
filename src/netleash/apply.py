@@ -28,6 +28,8 @@ from .plans import NeedsHuman, Plan, PlanError, PlanStore
 from .policy import FAMILY, Policy
 from .textsafe import redact
 
+POST_CHECK_TIMEOUT = 2.0
+
 # Platforms whose automatic rollback is proven in the lab. Empty until the FRR lab can run
 # (FRR's daemons need SYS_ADMIN at start-up, which the lab container does not get).
 ROLLBACK_PROVEN: set[str] = set()
@@ -87,12 +89,32 @@ def detect_mgmt_interface(dev: Device, output: str) -> str | None:
     return None
 
 
-def mgmt_guard(dev: Device, lines: tuple[str, ...], detected: str | None) -> None:
-    """Refuse a plan that touches what carries the SSH session (interface, VRF, ACL) or any vty."""
+def _route_prefix(toks: list[str]):
+    """`ip route A.B.C.D/N ...`, `ip route A.B.C.D M.M.M.M ...` or `ipv6 route X::/N ...` -> network."""
+    try:
+        if "/" in toks[2]:
+            return ipaddress.ip_network(toks[2], strict=False)
+        return ipaddress.ip_network(f"{toks[2]}/{toks[3]}", strict=False)
+    except (IndexError, ValueError):
+        return None
+
+
+def mgmt_guard(dev: Device, lines: tuple[str, ...], detected: str | None, client_ip: str | None = None,
+               check_interfaces: bool = True, need_client: bool = True) -> None:
+    """Refuse a plan that could cut the SSH session the rollback needs: the management interface,
+    VRF or ACL, any vty, global routing on/off, a default route, or a route whose prefix contains
+    the address NetLeash connects from (unless the inventory says mgmt.out_of_band: true).
+    Unknown -> refused (fail closed)."""
     ifaces = [x for x in (dev.mgmt_interface, detected) if x]
-    if not ifaces:
+    if check_interfaces and not ifaces:
         raise PlanError(f"{dev.name}: cannot tell which interface carries the SSH session; declare "
                         "mgmt.interface for this device in the inventory", code="mgmt_unknown")
+    client = None
+    if client_ip:
+        try:
+            client = ipaddress.ip_address(client_ip)
+        except ValueError:
+            client = None
     for i, raw in enumerate(lines, 1):
         toks = raw.split()
         low = [t.lower() for t in toks]
@@ -112,9 +134,55 @@ def mgmt_guard(dev: Device, lines: tuple[str, ...], detected: str | None) -> Non
             hit = "management ACL"
         if low[0] in ("line", "vty") or "vty" in low:
             hit = "vty"
+        if low[:2] in (["ip", "routing"], ["ipv6", "unicast-routing"]) or low[:2] == ["ip", "default-gateway"] \
+                or low[:2] == ["ip", "default-network"]:
+            hit = "global routing"
+        if low[:2] in (["ip", "route"], ["ipv6", "route"]) and not dev.mgmt_out_of_band:
+            net = _route_prefix(toks)
+            if net is None:
+                hit = "routing (route not understood)"
+            elif net.prefixlen == 0:
+                hit = "default route"
+            elif client is not None and client.version == net.version and client in net:
+                hit = f"route to this client's address ({client})"
+            elif client is None and need_client:
+                hit = "routing (this client's address is unknown)"
         if hit:
             raise PolicyRefused(f"{dev.name} line {i}: touches the {hit}; refused in v3.0 because a "
                                 "change there could cut the SSH session the rollback needs", "mgmt_guard")
+
+
+def client_address(conn) -> str | None:
+    """The local address of NetLeash's SSH connection (what the device sees, unless NATed)."""
+    try:
+        return conn.remote_conn.get_transport().sock.getsockname()[0]
+    except Exception:
+        return None
+
+
+def search_limited(pattern: str, text: str, timeout: float = None) -> bool | None:
+    """re.search in a child process with a time limit (a post-check regex cannot hang approve).
+    Returns True/False, or None if it did not finish in time."""
+    import multiprocessing as mp
+
+    from ._rematch import search_worker
+
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=False)
+    p = ctx.Process(target=search_worker, args=(pattern, text[:256 * 1024], child), daemon=True)
+    p.start()
+    child.close()
+    try:
+        if parent.poll(POST_CHECK_TIMEOUT if timeout is None else timeout):
+            return bool(parent.recv())
+        return None
+    except EOFError:
+        return None
+    finally:
+        if p.is_alive():
+            p.kill()
+        p.join(5)
+        parent.close()
 
 
 # ------------------------------------------------------------------ backups
@@ -172,8 +240,8 @@ class Applier:
             dev = self.inv.get(name)
             if FAMILY[dev.platform] != "ios":
                 raise PlanError(f"{dev.name}: change plans support IOS-style CLIs (IOS, FRR) in v3.0")
-            if dev.mgmt_interface:
-                mgmt_guard(dev, plan.lines, None)  # cheap early refusal before connecting
+            # cheap early refusal before connecting (the client-address check runs at apply time)
+            mgmt_guard(dev, plan.lines, None, check_interfaces=bool(dev.mgmt_interface), need_client=False)
             modes[name] = rollback_mode(dev, experimental, no_rollback)
         return modes
 
@@ -209,7 +277,7 @@ class Applier:
                     detected = detect_mgmt_interface(dev, conn.send_command(IF_BRIEF[dev.platform]))
                 else:
                     detected = None
-                mgmt_guard(dev, plan.lines, detected)
+                mgmt_guard(dev, plan.lines, detected, client_address(conn))
                 backup = self._running(conn, dev)
                 res.backup = str(save_backup(dev.name, backup))
                 left = self.deadline - (time.monotonic() - start)
@@ -221,7 +289,11 @@ class Applier:
                         raise TimeoutError("device deadline passed")
                     out = conn.send_command(pc.command, read_timeout=max(5, self.deadline -
                                                                          (time.monotonic() - start)))
-                    if not re.search(pc.expect, out):
+                    matched = search_limited(pc.expect, out)
+                    if matched is None:
+                        raise PlanError(f"post-check regex /{pc.expect}/ took too long; treated as failed",
+                                        code="post_check_failed")
+                    if not matched:
                         raise PlanError(f"post-check failed: `{pc.command}` did not match /{pc.expect}/",
                                         code="post_check_failed")
                 if time.monotonic() - start > self.deadline:
@@ -268,7 +340,8 @@ class Applier:
 
     def apply(self, plan: Plan, modes: dict[str, str]) -> tuple[str, list[DeviceResult]]:
         """Sequential; stops at the first failure and rolls back that device and the ones done."""
-        self.store.set_state(plan.id, "applying")
+        if self.store.state(plan.id)["state"] != "applying":
+            self.store.transition(plan.id, "proposed", "applying")
         done: list[tuple[Device, str, DeviceResult]] = []
         results: list[DeviceResult] = []
         failed = False
@@ -290,8 +363,12 @@ class Applier:
             for dev, backup, res in reversed(done):
                 self._rollback_one(dev, backup, modes[dev.name], res)
             any_bad = any(r.rollback == "failed" for r in results)
-            state = "failed" if any_bad or any(r.rollback == "none" and r.applied for r in results) \
-                else "rolled_back"
+            if all(r.backup is None for r in results) and not any_bad:
+                state = "rejected"  # refused before any config was sent (e.g. the management guard)
+            elif any_bad or any(r.rollback == "none" and r.applied for r in results):
+                state = "failed"
+            else:
+                state = "rolled_back"
         else:
             state = "applied"
         self.store.set_state(plan.id, state, results=[public_result(r) for r in results],

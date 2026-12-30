@@ -43,69 +43,88 @@ class Tools:
         self.audit = audit or AuditLog()
         self.actor = actor
 
-    def _done(self, tool: str, args: dict, result: dict) -> dict:
-        self.audit.append(self.actor, f"tool:{tool}", args, result)
+    def _call(self, tool: str, args: dict, fn) -> dict:
+        """Run a tool; any unexpected exception becomes a fixed message (no exception text, which
+        could carry device output, ever reaches the model). The call is audited either way."""
+        result = {"ok": False, "error": "internal", "message": f"{tool}: unexpected error; see the audit log"}
+        try:
+            result = fn()
+        except Exception as e:
+            result = {"ok": False, "error": "internal",
+                      "message": f"{tool}: unexpected {type(e).__name__}; nothing more is shown"}
+        finally:
+            self.audit.append(self.actor, f"tool:{tool}", args, result)
         return result
 
     def list_devices(self, role: str | None = None) -> dict:
-        return self._done("list_devices", {"role": role}, self.ops.list_devices(role))
+        return self._call("list_devices", {"role": role}, lambda: self.ops.list_devices(role))
 
     def device_facts(self, device: str) -> dict:
-        return self._done("device_facts", {"device": device}, self.ops.device_facts(device))
+        return self._call("device_facts", {"device": device}, lambda: self.ops.device_facts(device))
 
     def run_show(self, device: str, command: str) -> dict:
-        return self._done("run_show", {"device": device, "command": command}, self.ops.run_show(device, command))
+        return self._call("run_show", {"device": device, "command": command},
+                          lambda: self.ops.run_show(device, command))
 
     def run_show_many(self, devices: list[str], command: str) -> dict:
-        return self._done("run_show_many", {"devices": devices, "command": command},
-                          self.ops.run_show_many(devices, command))
+        return self._call("run_show_many", {"devices": devices, "command": command},
+                          lambda: self.ops.run_show_many(devices, command))
 
     def get_config(self, device: str, section: str | None = None) -> dict:
-        return self._done("get_config", {"device": device, "section": section},
-                          self.ops.get_config(device, section))
+        return self._call("get_config", {"device": device, "section": section},
+                          lambda: self.ops.get_config(device, section))
 
     def propose_change(self, devices: list[str], lines: list[str], intent: str,
                        post_checks: list[dict] | None = None) -> dict:
         args = {"devices": devices, "lines": lines, "intent": intent, "post_checks": post_checks}
-        try:
-            plan, results = self.store.create(self.inv, self.policy, devices, lines, intent, post_checks,
-                                              author=self.actor)
-            res = {"ok": True, "plan_id": plan.id, "state": "proposed", "devices": list(plan.devices),
-                   "lines": list(plan.lines), "policy": results,
-                   "next": f"awaiting human approval: a human runs `netleash approve {plan.id}` in a terminal"}
-        except PolicyRefused as e:
-            res = {"ok": False, "error": "refused", "rule": e.rule, "message": str(e)}
-        except NetLeashError as e:
-            res = {"ok": False, "error": e.code, "message": str(e)}
-        return self._done("propose_change", args, res)
+
+        def go():
+            try:
+                plan, results = self.store.create(self.inv, self.policy, devices, lines, intent, post_checks,
+                                                  author=self.actor)
+            except PolicyRefused as e:
+                return {"ok": False, "error": "refused", "rule": e.rule, "message": str(e)}
+            except NetLeashError as e:
+                return {"ok": False, "error": e.code, "message": str(e)}
+            return {"ok": True, "plan_id": plan.id, "state": "proposed", "devices": list(plan.devices),
+                    "lines": list(plan.lines), "policy": results,
+                    "next": f"awaiting human approval: a human runs `netleash approve {plan.id}` in a terminal"}
+
+        return self._call("propose_change", args, go)
 
     def plan_status(self, plan_id: str) -> dict:
-        try:
-            st = self.store.current_state(plan_id)
-            res = {"ok": True, "plan_id": plan_id, "state": st["state"],
-                   "results": [_public(r) for r in st.get("results", [])]}
-        except NetLeashError as e:
-            res = {"ok": False, "error": e.code, "message": str(e)}
-        return self._done("plan_status", {"plan_id": plan_id}, res)
+        def go():
+            try:
+                st = self.store.current_state(plan_id)
+            except NetLeashError as e:
+                return {"ok": False, "error": e.code, "message": str(e)}
+            return {"ok": True, "plan_id": plan_id, "state": st["state"],
+                    "results": [_public(r) for r in st.get("results", [])]}
+
+        return self._call("plan_status", {"plan_id": plan_id}, go)
 
     def list_plans(self) -> dict:
-        plans = []
-        for pid in self.store.list()[-100:]:
-            try:
-                plans.append({"plan_id": pid, "state": self.store.current_state(pid)["state"]})
-            except NetLeashError:
-                continue
-        return self._done("list_plans", {}, {"ok": True, "plans": plans})
+        def go():
+            plans = []
+            for pid in self.store.list()[-100:]:
+                try:
+                    plans.append({"plan_id": pid, "state": self.store.current_state(pid)["state"]})
+                except NetLeashError:
+                    continue
+            return {"ok": True, "plans": plans}
+
+        return self._call("list_plans", {}, go)
 
     def audit_tail(self, n: int = 20) -> dict:
         try:
             n = max(1, min(int(n), 100))
         except (TypeError, ValueError):
             n = 20
-        entries = self.audit.tail(n)
-        res = {"ok": True, "entries": [untrusted("audit", _audit_line(e), 2000) for e in entries]}
-        return self._done("audit_tail", {"n": n}, res)
 
+        def go():
+            return {"ok": True, "entries": [untrusted("audit", _audit_line(e), 2000) for e in self.audit.tail(n)]}
+
+        return self._call("audit_tail", {"n": n}, go)
 
 def _public(r: dict) -> dict:
     allowed = ("device", "applied", "error", "message", "diff", "rollback", "rollback_diff")

@@ -65,7 +65,13 @@ def frr(tmp_path_factory):
         _docker("network", "create", "--internal", NETWORK)
     password = "CANARY-FRR-LAB-" + secrets.token_hex(8)
     name = "netleash-lab-" + secrets.token_hex(4)
-    _docker(*guard.run_args(name, NETWORK, IMAGE, password))
+    _docker(*guard.run_args(name, NETWORK, IMAGE))
+    # Stream the container log from the start: with --rm, an early exit would otherwise lose it.
+    log_to = os.environ.get("NETLEASH_LAB_LOG")
+    follower = None
+    if log_to:
+        follower = subprocess.Popen(["docker", "logs", "-f", name], stdout=open(log_to, "w"),  # noqa: SIM115
+                                    stderr=subprocess.STDOUT)
     try:
         info = json.loads(_docker("inspect", name).stdout)[0]
         net = json.loads(_docker("network", "inspect", NETWORK).stdout)[0]
@@ -73,6 +79,8 @@ def frr(tmp_path_factory):
         if problems:
             pytest.fail("lab guards do not hold; container removed: " + "; ".join(problems))
         ip = info["NetworkSettings"]["Networks"][NETWORK]["IPAddress"]
+        subprocess.run(["docker", "exec", "-i", name, "sh", "-c", "umask 077; mkdir -p /run/lab; cat > /run/lab/pw.tmp"
+                        " && mv /run/lab/pw.tmp /run/lab/pw"], input=password, text=True, check=True, timeout=60)
         deadline = time.time() + 60
         while time.time() < deadline:
             logs = _docker("logs", name, check=False)
@@ -83,11 +91,11 @@ def frr(tmp_path_factory):
             pytest.fail("lab container did not start sshd:\n" + logs.stderr[-2000:])
         yield {"name": name, "host": ip, "port": 22, "password": password}
     finally:
-        log_to = os.environ.get("NETLEASH_LAB_LOG")
-        if log_to:  # container log for debugging, canary removed
-            logs = _docker("logs", name, check=False)
-            Path(log_to).write_text((logs.stdout + logs.stderr).replace(password, "<canary>"))
         _docker("rm", "-f", name, check=False)
+        if follower is not None:
+            follower.wait(timeout=30)
+            p = Path(log_to)
+            p.write_text(p.read_text(errors="replace").replace(password, "<canary>"))
         _docker("network", "rm", NETWORK, check=False)
 
 

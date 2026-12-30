@@ -13,6 +13,7 @@ _spec.loader.exec_module(guard)
 NET = {"Name": "netleash-lab", "Internal": True}
 GOOD = {
     "AppArmorProfile": "docker-default",
+    "Config": {"Env": ["PATH=/usr/sbin:/usr/bin"]},
     "Mounts": [],
     "NetworkSettings": {"Ports": {"22/tcp": None}},
     "HostConfig": {
@@ -58,6 +59,7 @@ def _bad(path, value):
     (("HostConfig", "NetworkMode"), "bridge", "network mode"),
     (("HostConfig", "PidMode"), "host", "host pid"),
     (("HostConfig", "AutoRemove"), False, "--rm"),
+    (("Config", "Env"), ["PATH=/x", "LAB_PASSWORD=CANARY"], "password"),
 ])
 def test_each_guard_fails_closed(path, value, expect):
     problems = guard.check_container(_bad(path, value), NET)
@@ -69,9 +71,10 @@ def test_network_must_be_internal():
 
 
 def test_run_args_are_the_guarded_shape():
-    a = guard.run_args("n", "netleash-lab", "img", "pw")
+    a = guard.run_args("n", "netleash-lab", "img")
     assert a[:3] == ["run", "-d", "--rm"] and "--read-only" in a and "--privileged" not in a
     assert "-p" not in a and "-v" not in a and "--mount" not in a and "--device" not in a
     caps = [a[i + 1] for i, x in enumerate(a) if x == "--cap-add"]
     assert caps == guard.LAB_CAPS and a[a.index("--cap-drop") + 1] == "ALL"
     assert "no-new-privileges" in a and "apparmor=docker-default" in a
+    assert "-e" not in a and not any("PASSWORD" in x for x in a)

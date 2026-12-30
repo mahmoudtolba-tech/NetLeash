@@ -11,6 +11,9 @@ Why each guard exists (security ruling 2026-12-30, option 2: one disposable cont
 - no mounts other than those tmpfs: the host filesystem is never visible.
 - an --internal network and no published ports: the container has no outbound path and nothing
   listens on the host; the test reaches sshd on the bridge IP.
+- the per-run canary password is never in the container's environment (`docker inspect` would show
+  it): the test writes it into a tmpfs file over `docker exec -i` stdin, and the entrypoint reads
+  and deletes it.
 - --rm, one container, under the heavy lock, never in CI.
 If any check fails, the lab removes the container and stops before any test talks to it.
 """
@@ -24,7 +27,7 @@ TMPFS = {"/run": "rw,nosuid,nodev,size=16m", "/var/tmp": "rw,nosuid,nodev,size=1
          "/etc/frr": "rw,nosuid,nodev,size=1m"}
 
 
-def run_args(name: str, network: str, image: str, password: str) -> list[str]:
+def run_args(name: str, network: str, image: str) -> list[str]:
     """The only way the lab starts its container."""
     args = ["run", "-d", "--rm", "--name", name, "--network", network,
             "--cap-drop", "ALL"]
@@ -35,7 +38,7 @@ def run_args(name: str, network: str, image: str, password: str) -> list[str]:
     for path, opts in TMPFS.items():
         args += ["--tmpfs", f"{path}:{opts}"]
     args += ["--pids-limit", "256", "--memory", "512m", "--sysctl", "net.ipv4.ip_forward=1",
-             "-e", f"LAB_PASSWORD={password}", image]
+             image]
     return args
 
 
@@ -85,6 +88,9 @@ def check_container(info: dict, network_info: dict) -> list[str]:
         problems.append("the lab network is not --internal")
     if "host" in (hc.get("PidMode"), hc.get("IpcMode"), hc.get("UTSMode"), hc.get("UsernsMode")):
         problems.append("host pid/ipc/uts namespace in use")
+    env = (info.get("Config", {}) or {}).get("Env") or []
+    if any("PASSWORD" in e.split("=", 1)[0].upper() for e in env):
+        problems.append("a password is in the container environment")
     if not hc.get("AutoRemove"):
         problems.append("--rm (AutoRemove) is not set")
     return problems

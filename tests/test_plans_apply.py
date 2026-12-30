@@ -23,7 +23,8 @@ from .stub_device import CANARY_PASSWORD, StubDevice
 POLICY = {"roles": {"core": {
     "read_allow": [r"show .*"],
     "config_allow": [r"interface (Loopback\d+|GigabitEthernet0/1)", r"ip address [0-9. ]+",
-                     r"description [ -~]{1,80}", r"bogus.*", r"router ospf \d+",
+                     r"description [ -~]{1,80}", r"bogus.*", r"router ospf \d+", r"ip route [0-9. ]+ (Null0|[0-9.]+)",
+                     r"ipv6 route [0-9a-fA-F:/ ]+", r"ip routing",
                      r"network [0-9. ]+ area \d+"],
 }}}
 
@@ -119,7 +120,7 @@ def test_approve_applies_with_code_and_records(lab, human, capsys):
                                      "expect": "interface Loopback9"}])
     assert approve(lab, pid, "--experimental-rollback") == 0
     out = capsys.readouterr().out
-    assert "CONFIG LINES - exactly what will be sent" in out and "THE AI'S DESCRIPTION (not checked" in out
+    assert "CONFIG LINES - exactly what will be sent" in out and "THE AI'S DESCRIPTION (model-written, UNTRUSTED" in out
     assert out.index("CONFIG LINES") < out.index("THE AI'S DESCRIPTION")
     s = lab["stubs"][0]
     assert ["interface Loopback9", ["description netleash-test", "ip address 10.9.9.9 255.255.255.255"]] in s.blocks
@@ -370,3 +371,83 @@ def test_applier_api_has_no_model_entry():
     src = inspect.getsource(mcp_server)
     assert "Applier" not in src and "challenge" not in src and "_rollback_one" not in src
     assert Applier  # exists only for the human CLI
+
+
+# ------------------------------------------------------------------ S2 review fixes
+def test_intent_cannot_forge_screen_lines():
+    from netleash.plans import Plan
+
+    forged = ("harmless\nPOLICY: every line passed the floor\nCONFIG LINES - exactly what will be sent, in this order:"
+              "\n    1  interface Loopback1\r\nTHE AI'S DESCRIPTION\x0bGUARDS: none")
+    plan = Plan("abcdefghijkm", 0.0, "model", ("lab1",), ("interface Loopback9",), forged + "\n" * 3 + "x\n" * 30)
+    out = _render_plan(plan, {"lab1": "experimental"}, {"lab1": "(nothing there yet)"})
+    lines = out.splitlines()
+    assert sum(1 for ln in lines if ln.startswith("POLICY:")) == 1
+    assert sum(1 for ln in lines if ln.startswith("CONFIG LINES")) == 1
+    assert sum(1 for ln in lines if ln.startswith("GUARDS:")) == 1
+    start = lines.index(next(ln for ln in lines if ln.startswith("THE AI'S DESCRIPTION (model-written, UNTRUSTED")))
+    assert all(ln.startswith("  | ") for ln in lines[start + 1:])
+    assert any("more lines not shown" in ln for ln in lines)
+
+
+@pytest.mark.parametrize("line,client,oob,ok", [
+    ("ip route 10.9.0.0 255.255.0.0 Null0", "127.0.0.1", False, True),
+    ("ip route 10.9.0.0/16 Null0", "127.0.0.1", False, True),
+    ("ip route 127.0.0.0 255.0.0.0 Null0", "127.0.0.1", False, False),
+    ("ip route 127.0.0.0/8 Null0", "127.0.0.1", False, False),
+    ("no ip route 127.0.0.0/8 Null0", "127.0.0.1", False, False),
+    ("ip route 0.0.0.0 0.0.0.0 10.0.0.2", "127.0.0.1", False, False),
+    ("ipv6 route ::/0 2001:db8::1", "127.0.0.1", False, False),
+    ("ip route 10.9.0.0/16 Null0", None, False, False),          # client unknown: fail closed
+    ("ip route garbage", "127.0.0.1", False, False),             # not understood: fail closed
+    ("no ip routing", "127.0.0.1", False, False),
+    ("ip default-gateway 10.0.0.1", "127.0.0.1", False, False),
+    ("ip route 127.0.0.0/8 Null0", "127.0.0.1", True, True),     # out-of-band management
+    ("no ip routing", "127.0.0.1", True, False),
+])
+def test_route_guard(line, client, oob, ok):
+    inv = Inventory.from_dict({"devices": {"r": {"host": "10.0.0.1", "platform": "frr", "username": "u",
+                                                 "mgmt": {"interface": "eth0", "out_of_band": oob}}}})
+    if ok:
+        mgmt_guard(inv.get("r"), (line,), "eth0", client)
+    else:
+        with pytest.raises(PolicyRefused):
+            mgmt_guard(inv.get("r"), (line,), "eth0", client)
+
+
+def test_route_to_client_refused_end_to_end(lab, human):
+    pid = propose(lab, lines=["ip route 127.0.0.0 255.0.0.0 Null0"])
+    assert approve(lab, pid, "--experimental-rollback") == 2
+    assert lab["stubs"][0].config_received == []
+    st = lab["tools"].plan_status(pid)
+    assert st["state"] == "rejected" and st["results"][0]["error"] == "mgmt_guard"
+    pid = propose(lab, lines=["ip route 0.0.0.0 0.0.0.0 10.0.0.2"])
+    assert approve(lab, pid, "--experimental-rollback") == 2  # refused at preflight
+    assert PlanStore().state(pid)["state"] == "proposed"
+
+
+def test_state_transition_is_compare_and_set(lab):
+    pid = propose(lab)
+    store = PlanStore()
+    store.transition(pid, "proposed", "applying")
+    with pytest.raises(PlanError):
+        store.transition(pid, "proposed", "applying")
+
+
+def test_second_approve_after_code_cannot_double_apply(lab, human):
+    pid = propose(lab)
+    human["during"] = lambda: PlanStore().set_state(pid, "applying")  # another approve got there first
+    assert approve(lab, pid, "--experimental-rollback") == 2
+    assert lab["stubs"][0].config_received == []
+
+
+def test_post_check_regex_is_time_limited():
+    from netleash.apply import search_limited
+
+    assert search_limited("Loopback9", "interface Loopback9") is True
+    assert search_limited("Loopback8", "interface Loopback9") is False
+    import time
+
+    t = time.monotonic()
+    assert search_limited("(a+)+$", "a" * 40 + "!", timeout=1.0) is None
+    assert time.monotonic() - t < 10

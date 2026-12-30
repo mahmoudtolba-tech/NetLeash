@@ -47,7 +47,7 @@ PLATFORMS = {
 
 MAX_CIDR_HOSTS = 256
 DEVICE_KEYS = {"host", "port", "platform", "role", "username", "auth", "enable", "description", "mgmt"}
-MGMT_KEYS = {"interface", "vrf", "acls"}
+MGMT_KEYS = {"interface", "vrf", "acls", "out_of_band"}
 IFNAME_RE = re.compile(r"^[A-Za-z0-9/._:-]{1,64}$")
 
 
@@ -66,6 +66,9 @@ class Device:
     mgmt_interface: str | None = None
     mgmt_vrf: str | None = None
     mgmt_acls: tuple[str, ...] = ()
+    # True only if NetLeash reaches the device over a separate management network that no plan's
+    # routes can affect; it turns off the route checks of the management guard.
+    mgmt_out_of_band: bool = False
 
     @property
     def netmiko_type(self) -> str:
@@ -130,8 +133,11 @@ def _parse_device(name: str, d: dict) -> Device:
     for v in [x for x in (mi, mv) if x is not None] + list(acls):
         if not isinstance(v, str) or not IFNAME_RE.match(v):
             raise ConfigError(f"device {name}: mgmt names must match [A-Za-z0-9/._:-]{{1,64}}")
+    oob = mgmt.get("out_of_band", False)
+    if not isinstance(oob, bool):
+        raise ConfigError(f"device {name}: mgmt.out_of_band must be true or false")
     return Device(name, host, port, platform, role, username, auth, enable, description,
-                  mi, mv, tuple(acls))
+                  mi, mv, tuple(acls), oob)
 
 
 class Inventory:

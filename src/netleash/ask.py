@@ -74,6 +74,17 @@ def _tools_param():
         for n, d, p, r in TOOL_SCHEMAS]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the request (and the Bearer key) somewhere else: refuse it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise AskError(f"the model endpoint answered {code} (redirected; refused)")
+
+
+# No environment proxies (HTTP(S)_PROXY would see the request and the key), no redirects.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
 def _post(url: str, body: dict, timeout: float) -> dict:
     headers = {"Content-Type": "application/json"}
     key = os.environ.get("NETLEASH_MODEL_API_KEY")
@@ -82,8 +93,10 @@ def _post(url: str, body: dict, timeout: float) -> dict:
     req = urllib.request.Request(url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),  # noqa: S310 (scheme checked in check_url)
                                  headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 (scheme checked in check_url)
+        with _OPENER.open(req, timeout=timeout) as r:
             return json.loads(r.read(4 * 1024 * 1024))
+    except urllib.error.HTTPError as e:
+        raise AskError(f"the model endpoint answered HTTP {e.code}") from None
     except urllib.error.URLError as e:
         raise AskError(f"cannot reach the model at {url}: {e.reason}") from None
     except ValueError:

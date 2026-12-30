@@ -249,7 +249,13 @@ def _render_plan(plan, modes, sections) -> str:
     for d, text in sections.items():
         out += ["", f"CURRENT CONFIG on {d} (redacted, sections the plan touches):"]
         out += ["  " + x for x in text.splitlines()]
-    out += ["", "THE AI'S DESCRIPTION (not checked; the lines above are what counts):", "  " + plan.intent]
+    out += ["", "GUARDS: the management interface/VRF/ACL, any vty, global routing, default routes and routes",
+            "covering this client's address are refused before anything is sent."]
+    out += ["", "THE AI'S DESCRIPTION (model-written, UNTRUSTED, not checked; only the lines above count):"]
+    intent_lines = plan.intent.splitlines() or [""]
+    out += ["  | " + x[:200] for x in intent_lines[:20]]
+    if len(intent_lines) > 20:
+        out.append(f"  | ...[{len(intent_lines) - 20} more lines not shown]")
     return "\n".join(term_safe(x) for x in out)
 
 
@@ -280,6 +286,7 @@ def cmd_approve(args):
     if not tty.challenge(f"approve plan {plan.id}", on_attempt=log_try):
         print("not approved")
         return 1
+    applier.store.transition(plan.id, "proposed", "applying")  # locked compare-and-set after the code
     audit.append("human", "approve:apply", {"plan": plan.id, "sha256": plan.sha256(), "modes": modes})
     state, results = applier.apply(plan, modes)
     for r in results:
@@ -294,7 +301,7 @@ def cmd_approve(args):
     audit.append("human", f"approve:{state}", {"plan": plan.id},
                  {"state": state, "devices": [(r.device, r.rollback) for r in results]})
     print(term_safe(f"plan {plan.id}: {state}"))
-    return {"applied": 0, "rolled_back": 3}.get(state, 4)
+    return {"applied": 0, "rolled_back": 3, "rejected": 2}.get(state, 4)
 
 
 def cmd_rollback(args):

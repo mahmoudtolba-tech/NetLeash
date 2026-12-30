@@ -98,3 +98,72 @@ def test_cli_ask_prints_safely(pinned_ops, tmp_path, capsys, monkeypatch):
     assert "hostname is lab1" in out.out and "\x1b" not in out.out and "\x1b" not in out.err
     assert main(["-i", str(inv), "ask", "x", "--url", "https://models.example/v1"]) == 2
     m.srv.shutdown()
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_redirects_are_refused_and_the_key_never_follows(monkeypatch, code, pinned_ops):
+    hits = []
+
+    class Elsewhere(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            hits.append(dict(self.headers))
+            self.send_response(200)
+            self.end_headers()
+
+        do_GET = do_POST
+
+    other = HTTPServer(("127.0.0.1", 0), Elsewhere)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+
+    class Redirector(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.send_response(code)
+            self.send_header("Location", f"http://127.0.0.1:{other.server_port}/steal")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    red = HTTPServer(("127.0.0.1", 0), Redirector)
+    threading.Thread(target=red.serve_forever, daemon=True).start()
+    monkeypatch.setenv("NETLEASH_MODEL_API_KEY", "CANARY-NETLEASH-apikey")
+    tools = Tools(pinned_ops.inv, pinned_ops.policy, ops=pinned_ops, actor="local-model")
+    try:
+        with pytest.raises(ask.AskError, match="redirected; refused"):
+            ask.run("q", tools, f"http://127.0.0.1:{red.server_port}/v1", "m", on_event=lambda m: None)
+        assert hits == []
+    finally:
+        red.shutdown()
+        other.shutdown()
+
+
+def test_environment_proxies_are_ignored(monkeypatch, pinned_ops):
+    seen = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            seen.append(self.path)
+            self.send_response(502)
+            self.end_headers()
+
+        do_CONNECT = do_GET = do_POST
+
+    proxy = HTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    for var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(var, f"http://127.0.0.1:{proxy.server_port}")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    m = MockModel()
+    tools = Tools(pinned_ops.inv, pinned_ops.policy, ops=pinned_ops, actor="local-model")
+    assert ask.run("q", tools, m.url, "m", on_event=lambda x: None).startswith("hostname is lab1")
+    assert seen == [] and len(m.requests) == 3
+    proxy.shutdown()
+    m.srv.shutdown()

@@ -223,3 +223,34 @@ def test_injection_text_is_only_data(pinned_ops):
     r = pinned_ops.device_facts("lab1")
     assert r["version"]["untrusted"] is True
     assert INJECTION.split("\x1b")[0] in r["version"]["text"]
+
+
+def test_unexpected_errors_never_reach_the_caller_raw(pinned_ops, monkeypatch):
+    """A library/device exception (e.g. ReadTimeout carrying device text) becomes a fixed message."""
+    from netleash.mcp_server import Tools
+
+    class BoomConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def send_command(self, *a, **k):
+            raise RuntimeError("device said: " + CANARY_PASSWORD)
+
+    monkeypatch.setattr(pinned_ops, "_session", lambda dev: BoomConn())
+    for r in (pinned_ops.run_show("lab1", "show version"), pinned_ops.get_config("lab1")):
+        # the alias check sees the failure first and fails closed ("uncheckable" -> refused)
+        assert r["ok"] is False and r["error"] in ("refused", "ssh_error") and CANARY_PASSWORD not in json.dumps(r)
+    r = pinned_ops.device_facts("lab1")  # `show version` raises first: the catch-all
+    assert r["ok"] is False and r["error"] == "ssh_error" and CANARY_PASSWORD not in json.dumps(r)
+    monkeypatch.setattr("netleash.ops.Ops._check_aliases", lambda self, dev, conn: None)
+    r = pinned_ops.run_show("lab1", "show version")
+    assert r["error"] == "ssh_error" and CANARY_PASSWORD not in json.dumps(r)
+    tools = Tools(pinned_ops.inv, pinned_ops.policy, ops=pinned_ops)
+    monkeypatch.setattr(pinned_ops, "run_show", lambda d, c: (_ for _ in ()).throw(ValueError(CANARY_PASSWORD)))
+    r = tools.run_show("lab1", "show version")
+    assert r["error"] == "internal" and CANARY_PASSWORD not in json.dumps(r)
+    last = tools.audit.tail(1)[0]
+    assert last["event"] == "tool:run_show" and CANARY_PASSWORD not in json.dumps(last)
