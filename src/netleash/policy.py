@@ -84,6 +84,8 @@ ABBREV = {
     "huawei": {"dis": "display", "disp": "display", "cur": "current-configuration",
                "int": "interface", "inc": "include", "exc": "exclude", "beg": "begin"},
 }
+# Keywords whose remaining words are free text (descriptions, ACL remarks, names): not normalised.
+FREE_TEXT_AFTER = {"description", "remark", "name"}
 # In IOS "show run" means running-config, but "start" as a first word means a shell.
 FIRST_WORD_NO_ABBREV = {"run", "runn", "start"}
 
@@ -262,6 +264,9 @@ class Policy:
         abbrev = ABBREV[family]
         out = []
         for i, w in enumerate(words):
+            if out and out[-1] in FREE_TEXT_AFTER:
+                out.extend(words[i:])  # free text: kept exactly as written
+                break
             lw = w.lower()
             if lw in abbrev and not (first and i == 0 and lw in FIRST_WORD_NO_ABBREV):
                 out.append(abbrev[lw])

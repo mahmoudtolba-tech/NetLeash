@@ -34,10 +34,13 @@ def require_tty(what: str) -> None:
 
 def ask(prompt: str, what: str) -> str:
     require_tty(what)
-    with open("/dev/tty", "r+", encoding="utf-8", errors="replace") as tty:
-        tty.write(prompt)
-        tty.flush()
-        return tty.readline().rstrip("\n")
+    # Separate write and read handles: a text-mode "r+" handle on a terminal is not seekable and
+    # fails on the first write (found by qa on a real pty).
+    with open("/dev/tty", "w", encoding="utf-8", errors="replace") as out, \
+            open("/dev/tty", encoding="utf-8", errors="replace") as inp:
+        out.write(prompt)
+        out.flush()
+        return inp.readline().rstrip("\r\n")
 
 
 def ask_secret(prompt: str, what: str) -> str:

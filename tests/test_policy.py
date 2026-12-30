@@ -127,3 +127,13 @@ def test_bad_policy_files():
                 {"deny": [""]}, []):
         with pytest.raises(ConfigError):
             Policy.from_dict(bad)
+
+
+def test_free_text_after_description_is_not_normalised():
+    pol = Policy.from_dict({"roles": {"core": {"config_allow": [r"description [ -~]{1,80}", r"remark [ -~]+"]}}})
+    d = pol.check_config_line(" description to a core switch in Lo room", "cisco_ios", "core")
+    assert d.normalised == "description to a core switch in Lo room"
+    assert pol.check_config_line("remark allow sh from a jump host", "cisco_ios", "core").allowed
+    for bad in ("description x ; reload", "description x\nreload", "description \x1b[2J"):
+        with pytest.raises(PolicyRefused):
+            pol.check_config_line(bad, "cisco_ios", "core")
