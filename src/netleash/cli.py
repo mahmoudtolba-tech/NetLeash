@@ -158,29 +158,31 @@ def cmd_creds_set(args):
 
 def cmd_alias_ok(args):
     from . import tty
-    from .ops import ALIAS_CHECK, AliasStore, alias_digest, alias_lines
+    from .ops import AliasStore, alias_digest
 
     tty.require_tty("alias-ok")
     ops = _ops(args)
     dev = ops.inv.get(args.device)
-    cmd = ALIAS_CHECK.get(dev.platform)
-    if not cmd:
-        print(f"{dev.name}: platform {dev.platform} has no exec aliases; nothing to accept")
-        return 0
     with ops._session(dev) as conn:
-        lines = alias_lines(conn.send_command(cmd))
-    if not lines:
-        print(f"{dev.name}: no exec aliases defined")
+        state, lines = ops._alias_state(dev, conn)
+    if state == "none":
+        print(term_safe(f"{dev.name}: no exec aliases defined; nothing to accept"))
         return 0
-    print(f"{dev.name} defines {len(lines)} alias(es):")
-    for ln in lines:
-        print("  " + term_safe(ln, 200))
-    answer = tty.ask(f"Type the device name ({dev.name}) to accept exactly this list: ", "alias-ok")
+    if state == "uncheckable":
+        print(term_safe(f"{dev.name}: NetLeash CANNOT read the alias list with this account (error or no "
+                        "reply). Check the device yourself (e.g. `show aliases exec` with a privileged account)."))
+        prompt = f"Type the device name ({dev.name}) to accept that this device has no harmful aliases: "
+    else:
+        print(term_safe(f"{dev.name} defines {len(lines)} alias(es):"))
+        for ln in lines:
+            print("  " + term_safe(ln, 200))
+        prompt = f"Type the device name ({dev.name}) to accept exactly this list: "
+    answer = tty.ask(term_safe(prompt), "alias-ok")
     if answer.strip() != dev.name:
         print("not accepted")
         return 1
     AliasStore().accept(dev.name, alias_digest(lines))
-    print("accepted; any change to the list needs a new alias-ok")
+    print("accepted; any change to what the device reports needs a new alias-ok")
     return 0
 
 

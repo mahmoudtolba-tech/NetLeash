@@ -30,18 +30,57 @@ SECTION_RE = re.compile(r"^[A-Za-z0-9 /._:-]{1,64}$")
 RUNNING_CONFIG = {"ios": "show running-config", "junos": "show configuration",
                   "huawei": "display current-configuration"}
 VERSION = {"ios": "show version", "junos": "show version", "huawei": "display version"}
-# Internal (trusted) commands that list exec aliases or equivalent hooks.
+# Internal (trusted) commands that list exec aliases or equivalent hooks. The check FAILS CLOSED:
+# an error reply, an empty reply, or a reply without the expected marker means "cannot check",
+# which is refused until a human runs `netleash alias-ok` (low-privilege accounts often get
+# "% Invalid input" or nothing for running-config).
+#   kind "ios_aliases": `show aliases exec` must print its header; built-in default aliases are ignored.
+#   kind "marker": a running-config filter that also matches a line every config has (hostname).
 ALIAS_CHECK = {
-    "cisco_ios": "show running-config | include ^alias",
-    "cisco_xe": "show running-config | include ^alias",
-    "cisco_xr": "show running-config | include ^alias",
-    "arista_eos": "show running-config | include ^alias",
-    "cisco_nxos": "show running-config | include ^cli alias",
-    "juniper_junos": "show configuration system scripts op | display set",
-    "huawei": "display current-configuration | include command-alias",
+    "cisco_ios": ("ios_aliases", "show aliases exec"),
+    "cisco_xe": ("ios_aliases", "show aliases exec"),
+    "cisco_xr": ("marker", "show running-config | include ^alias|^hostname"),
+    "arista_eos": ("marker", "show running-config | include ^alias|^hostname"),
+    "cisco_nxos": ("marker", "show running-config | include ^cli alias|^hostname"),
+    "juniper_junos": ("marker", 'show configuration system | display set | match "scripts op|host-name"'),
+    "huawei": ("marker", "display current-configuration | include command-alias|sysname"),
     "frr": None,  # vtysh has no exec aliases
 }
 ALIAS_LINE = re.compile(r"^\s*(alias\s|cli alias\s|set system scripts op|command-alias)", re.IGNORECASE)
+MARKER_LINE = re.compile(r"^\s*(hostname\s|set system host-name\s|sysname\s)", re.IGNORECASE)
+ERROR_LINE = re.compile(r"^\s*%|invalid input|incomplete command|ambiguous command|unknown command|"
+                        r"not authori[sz]ed|permission denied|access denied|^\s*error:|syntax error",
+                        re.IGNORECASE)
+IOS_DEFAULT_ALIASES = {("h", "help"), ("lo", "logout"), ("p", "ping"), ("r", "resume"), ("s", "show"),
+                       ("u", "undebug"), ("un", "undebug"), ("w", "where")}
+UNCHECKABLE = "UNCHECKABLE"
+
+
+def alias_status(platform: str, output: str) -> tuple[str, list[str]]:
+    """Return ("none" | "aliases" | "uncheckable", lines). Lines are what the human accepts."""
+    spec = ALIAS_CHECK.get(platform)
+    if spec is None:
+        return "none", []
+    kind, _ = spec
+    lines = [ln for ln in output.splitlines() if ln.strip()]
+    if not lines or any(ERROR_LINE.search(ln) for ln in lines):
+        return "uncheckable", [UNCHECKABLE]
+    if kind == "ios_aliases":
+        if not any("aliases" in ln.lower() for ln in lines):
+            return "uncheckable", [UNCHECKABLE]
+        found = []
+        for ln in lines:
+            if "aliases" in ln.lower():
+                continue
+            parts = ln.split(None, 1)
+            if len(parts) == 2 and (parts[0].lower(), parts[1].strip().lower()) in IOS_DEFAULT_ALIASES:
+                continue
+            found.append(" ".join(ln.split()))
+        return ("aliases" if found else "none"), sorted(set(found))
+    if not any(MARKER_LINE.match(ln) for ln in lines):
+        return "uncheckable", [UNCHECKABLE]
+    found = sorted({ln.strip() for ln in lines if ALIAS_LINE.match(ln)})
+    return ("aliases" if found else "none"), found
 
 
 def _connect(device: Device, creds, known_hosts: Path, timeout: int = 20):
@@ -125,10 +164,6 @@ class AliasStore:
         self.path.write_text(json.dumps(data, indent=1, sort_keys=True))
 
 
-def alias_lines(output: str) -> list[str]:
-    return sorted({ln.strip() for ln in output.splitlines() if ALIAS_LINE.match(ln)})
-
-
 def alias_digest(lines: list[str]) -> str:
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 
@@ -184,17 +219,28 @@ class Ops:
     def _session(self, dev: Device):
         return _connect(dev, self.creds_for(dev), self.known_hosts, self.timeout)
 
+    def _alias_state(self, dev: Device, conn) -> tuple[str, list[str]]:
+        spec = ALIAS_CHECK.get(dev.platform)
+        if not spec:
+            return "none", []
+        try:
+            out = conn.send_command(spec[1], read_timeout=self.timeout)
+        except Exception:
+            return "uncheckable", [UNCHECKABLE]
+        return alias_status(dev.platform, out)
+
     def _check_aliases(self, dev: Device, conn) -> None:
-        cmd = ALIAS_CHECK.get(dev.platform)
-        if not cmd:
+        state, lines = self._alias_state(dev, conn)
+        if state == "none" or self.aliases.ok(dev.name, alias_digest(lines)):
             return
-        lines = alias_lines(conn.send_command(cmd, read_timeout=self.timeout))
-        if lines and not self.aliases.ok(dev.name, alias_digest(lines)):
+        if state == "uncheckable":
             raise PolicyRefused(
-                f"{dev.name} has {len(lines)} exec alias(es) defined, which could turn an allowed command "
-                f"into something else; a human reviews them with `netleash alias-ok {dev.name}`",
-                "aliases",
-            )
+                f"NetLeash cannot read {dev.name}'s alias list (error or no reply, e.g. a low-privilege "
+                f"account), so an allowed command could be an alias; a human checks the device and runs "
+                f"`netleash alias-ok {dev.name}`", "aliases")
+        raise PolicyRefused(
+            f"{dev.name} has {len(lines)} exec alias(es) defined, which could turn an allowed command "
+            f"into something else; a human reviews them with `netleash alias-ok {dev.name}`", "aliases")
 
     # ------------------------------------------------------------ tools
     def list_devices(self, role: str | None = None) -> dict:
@@ -227,11 +273,10 @@ class Ops:
                 fam = FAMILY[dev.platform]
                 ver = redact(conn.send_command(VERSION[fam], read_timeout=self.timeout))
                 res["version"] = untrusted(f"{dev.name}:{VERSION[fam]}", "\n".join(ver.splitlines()[:40]), 4096)
-                cmd = ALIAS_CHECK.get(dev.platform)
-                if cmd:
-                    lines = alias_lines(conn.send_command(cmd, read_timeout=self.timeout))
-                    res["exec_aliases"] = len(lines)
-                    res["aliases_acknowledged"] = (not lines) or self.aliases.ok(dev.name, alias_digest(lines))
+                state, lines = self._alias_state(dev, conn)
+                res["aliases"] = state
+                res["exec_aliases"] = len(lines) if state == "aliases" else 0
+                res["aliases_acknowledged"] = state == "none" or self.aliases.ok(dev.name, alias_digest(lines))
             return res
         except NetLeashError as e:
             return self._refusal(device, e)

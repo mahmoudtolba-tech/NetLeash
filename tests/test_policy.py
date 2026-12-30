@@ -56,6 +56,8 @@ def test_read_allowed(cmd, expect):
     ("show running-config |", "pipe"),
     ("show running-config > flash:x", "shape"),
     ("show `x`", "shape"),
+    ("show ?", "shape"),
+    ("show running-config?", "shape"),
     ("! comment", "shape"),
     ("ping 10.0.0.1", "read_allow"),
     ("terminal length 0", "read_allow"),

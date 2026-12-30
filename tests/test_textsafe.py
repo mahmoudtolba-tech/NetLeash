@@ -53,3 +53,19 @@ def test_redact_ssh_public_keys():
     out = redact("\n".join(lines))
     assert body not in out and out.count("<redacted>") >= 4
     assert "ssh-ed25519" in out  # the key type stays visible
+
+
+def test_redact_ios_key_string_block():
+    cfg = "\n".join([
+        "ip ssh pubkey-chain",
+        "  username ops",
+        "   key-string",
+        "    AAAAB3NzaC1yc2EAAAADAQABAAABAQC7KEYMATERIALline1",
+        "    KEYMATERIALline2xyz",
+        "    exit",
+        "  quit",
+        "hostname lab1",
+    ])
+    out = redact(cfg)
+    assert "KEYMATERIAL" not in out and "AAAAB3" not in out
+    assert "exit" in out and "hostname lab1" in out

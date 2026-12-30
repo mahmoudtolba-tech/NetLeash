@@ -219,6 +219,8 @@ class Policy:
             raise PolicyRefused("command has control or non-ASCII characters", "shape")
         if ";" in command:
             raise PolicyRefused("';' is refused", "shape")
+        if "?" in command:
+            raise PolicyRefused("'?' (device help) is refused", "shape")
         if ">" in command or "<" in command or "`" in command:
             raise PolicyRefused("redirection characters are refused", "shape")
         if command.strip().startswith(("!", "#")):

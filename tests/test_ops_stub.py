@@ -85,8 +85,33 @@ def test_mismatched_host_key_refused(stub, isolated_state):
     r = Ops(inv, Policy(), timeout=10).run_show("lab1", "show version")
     assert r["error"] == "hostkey_mismatch", r
     assert stub.auth_attempts == 0
-    with pytest.raises(Exception, match="DIFFERENT"):
+    with pytest.raises(Exception, match="different host key is already pinned"):
         hostkeys.pin(inv.get("lab1"), stub.host_key)
+
+
+def test_new_key_type_for_pinned_host_is_a_change(stub):
+    """Pinning an RSA key for a host that already has an ECDSA pin must not silently add it."""
+    from netleash.errors import HostKeyError
+
+    dev = inventory_for(stub).get("lab1")
+    first = hostkeys.pin(dev, stub.host_key)
+    assert hostkeys.pin(dev, stub.host_key) == first  # same key again: fine
+    rsa = paramiko.RSAKey.generate(2048)
+    with pytest.raises(HostKeyError) as e:
+        hostkeys.pin(dev, rsa)
+    assert e.value.code == "hostkey_mismatch" and first in str(e.value)  # shows the existing fingerprint
+    assert list(hostkeys.pinned(dev)) == ["ecdsa-sha2-nistp256"]
+    hostkeys.pin(dev, rsa, replace=True)  # explicit human re-pin: old keys dropped
+    assert list(hostkeys.pinned(dev)) == ["ssh-rsa"]
+
+
+def test_known_hosts_created_0600_before_write(tmp_path, stub):
+    import os
+    import stat
+
+    p = tmp_path / "kh"
+    hostkeys.pin(inventory_for(stub).get("lab1"), stub.host_key, path=p)
+    assert stat.S_IMODE(os.stat(p).st_mode) == 0o600
 
 
 def test_wrong_password_message_has_no_secret(stub, isolated_state):
@@ -106,25 +131,67 @@ def test_fetch_and_pin_remote_key(stub):
     assert stub.auth_attempts == 0
 
 
+def _alias_ops(isolated_state, **kw):
+    s = StubDevice(**kw)
+    inv = inventory_for(s)
+    hostkeys.pin(inv.get("lab1"), s.host_key)
+    isolated_state.set_password("netleash", "device:lab1", CANARY_PASSWORD)
+    return s, Ops(inv, Policy(), timeout=10)
+
+
 def test_alias_device_refused_until_human_accepts(isolated_state):
     from netleash.ops import AliasStore, alias_digest
 
-    s = StubDevice(aliases=["s show running-config", "sv show version"])
+    s, ops = _alias_ops(isolated_state, aliases=["sr show running-config", "sv show version"])
     try:
-        inv = inventory_for(s)
-        hostkeys.pin(inv.get("lab1"), s.host_key)
-        isolated_state.set_password("netleash", "device:lab1", CANARY_PASSWORD)
-        ops = Ops(inv, Policy(), timeout=10)
         r = ops.run_show("lab1", "show version")
-        assert r["error"] == "refused" and r["rule"] == "aliases"
+        assert r["error"] == "refused" and r["rule"] == "aliases" and "2 exec alias" in r["message"]
         assert "show version" not in s.received
-        lines = ["alias exec s show running-config", "alias exec sv show version"]
-        AliasStore().accept("lab1", alias_digest(lines))
+        f = ops.device_facts("lab1")
+        assert (f["aliases"], f["exec_aliases"], f["aliases_acknowledged"]) == ("aliases", 2, False)
+        AliasStore().accept("lab1", alias_digest(["sr show running-config", "sv show version"]))
         assert ops.run_show("lab1", "show version")["ok"]
         s.aliases.append("x reload")  # list changed -> refused again
         assert ops.run_show("lab1", "show version")["rule"] == "aliases"
     finally:
         s.close()
+
+
+def test_default_ios_aliases_are_not_user_aliases(pinned_ops):
+    f = pinned_ops.device_facts("lab1")
+    assert (f["aliases"], f["exec_aliases"], f["aliases_acknowledged"]) == ("none", 0, True)
+
+
+@pytest.mark.parametrize("reply", ["error", "empty", "noheader"])
+def test_alias_check_fails_closed(isolated_state, reply):
+    """Low-privilege accounts get '% Invalid input' or nothing: that must refuse, not pass."""
+    from netleash.ops import UNCHECKABLE, AliasStore, alias_digest
+
+    s, ops = _alias_ops(isolated_state, alias_reply=reply)
+    try:
+        r = ops.run_show("lab1", "show version")
+        assert r["error"] == "refused" and r["rule"] == "aliases" and "cannot read" in r["message"]
+        assert "show version" not in s.received
+        assert ops.get_config("lab1")["rule"] == "aliases"
+        assert ops.device_facts("lab1")["aliases"] == "uncheckable"
+        AliasStore().accept("lab1", alias_digest([UNCHECKABLE]))  # what `alias-ok` stores after a human check
+        assert ops.run_show("lab1", "show version")["ok"]
+    finally:
+        s.close()
+
+
+def test_alias_status_marker_platforms():
+    from netleash.ops import alias_status
+
+    assert alias_status("cisco_nxos", "hostname n1\n") == ("none", [])
+    assert alias_status("cisco_nxos", "hostname n1\ncli alias name wr copy run start\n") == \
+        ("aliases", ["cli alias name wr copy run start"])
+    assert alias_status("cisco_nxos", "")[0] == "uncheckable"
+    assert alias_status("arista_eos", "% Invalid input (privileged mode required)")[0] == "uncheckable"
+    assert alias_status("arista_eos", "alias x show version")[0] == "uncheckable"  # no hostname marker
+    assert alias_status("juniper_junos", "set system host-name j1\nset system scripts op file x.slax")[0] == "aliases"
+    assert alias_status("huawei", "Error: Unrecognized command")[0] == "uncheckable"
+    assert alias_status("frr", "") == ("none", [])
 
 
 def test_list_devices_hides_hosts_by_default(pinned_ops, stub):

@@ -35,7 +35,20 @@ _PEM = re.compile(r"-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----", re.DOTALL)
 def redact(text: str) -> str:
     text = _PEM.sub("-----" + REDACTED + "-----", text)
     out = []
+    in_keystring = False
     for line in text.splitlines():
+        if in_keystring:
+            # IOS `key-string` blocks: every continuation line is key material until exit/quit.
+            st = line.strip()
+            if st.lower() in ("exit", "quit") or (line[:1] not in (" ", "\t") and st):
+                in_keystring = False
+            else:
+                if st:
+                    line = line[: len(line) - len(line.lstrip())] + REDACTED
+                out.append(line)
+                continue
+        if re.search(r"(?i)\bkey-string\s*$", line):
+            in_keystring = True
         m = _SECRET_WORD.search(line)
         if m:
             line = line[: m.end()] + " " + REDACTED
