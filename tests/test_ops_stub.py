@@ -157,6 +157,17 @@ def test_alias_device_refused_until_human_accepts(isolated_state):
         s.close()
 
 
+def test_ios_alias_containing_word_aliases_is_not_dropped():
+    from netleash.ops import alias_status
+
+    out = ("Exec mode aliases:\n  h         help\n  sa        show aliases exec\n"
+           "  aliases   show running-config\n  x         show mode aliases:")
+    state, found = alias_status("cisco_ios", out)
+    assert state == "aliases"
+    assert found == ["aliases show running-config", "sa show aliases exec", "x show mode aliases:"]
+    assert alias_status("cisco_ios", "  h   help\n  sa  show aliases exec")[0] == "uncheckable"  # no header
+
+
 def test_default_ios_aliases_are_not_user_aliases(pinned_ops):
     f = pinned_ops.device_facts("lab1")
     assert (f["aliases"], f["exec_aliases"], f["aliases_acknowledged"]) == ("none", 0, True)
@@ -174,8 +185,15 @@ def test_alias_check_fails_closed(isolated_state, reply):
         assert "show version" not in s.received
         assert ops.get_config("lab1")["rule"] == "aliases"
         assert ops.device_facts("lab1")["aliases"] == "uncheckable"
-        AliasStore().accept("lab1", alias_digest([UNCHECKABLE]))  # what `alias-ok` stores after a human check
+        store = AliasStore()
+        store.accept("lab1", alias_digest([UNCHECKABLE]))  # what `alias-ok` stores after a human check
         assert ops.run_show("lab1", "show version")["ok"]
+        import time
+
+        from netleash.ops import UNCHECKABLE_ACCEPT_DAYS
+
+        later = time.time() + UNCHECKABLE_ACCEPT_DAYS * 86400 + 60
+        assert not store.ok("lab1", alias_digest([UNCHECKABLE]), now=later)  # blind acceptance lapses
     finally:
         s.close()
 

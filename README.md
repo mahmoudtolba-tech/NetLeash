@@ -23,7 +23,10 @@
   - a built-in floor that no policy file can lift (device shells, aliases and schedulers,
     management-plane commands, boot/erase/reload/copy/configure, ...);
   - an optional `policy.yaml` per role: the allow-list is the boundary, the deny list is the backstop;
-  - devices with exec aliases defined are refused until a human reviews them (`netleash alias-ok`).
+  - devices with exec aliases defined are refused until a human reviews them (`netleash alias-ok`);
+    the acceptance is bound to the exact alias list. If the account cannot read the alias list at all
+    (an error or empty reply, common for low-privilege accounts), the device is refused too; a human
+    may vouch for it with `alias-ok`, and that acceptance lapses after 7 days.
 - **Redaction.** Passwords, secrets, keys, SNMP communities and hashes are masked in all device
   output, including `netleash config`.
 - **Untrusted-data envelope.** Device output is returned as

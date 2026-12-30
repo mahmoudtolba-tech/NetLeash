@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -54,6 +55,10 @@ ERROR_LINE = re.compile(r"^\s*%|invalid input|incomplete command|ambiguous comma
 IOS_DEFAULT_ALIASES = {("h", "help"), ("lo", "logout"), ("p", "ping"), ("r", "resume"), ("s", "show"),
                        ("u", "undebug"), ("un", "undebug"), ("w", "where")}
 UNCHECKABLE = "UNCHECKABLE"
+# `show aliases exec` prints exactly this header; alias lines are indented "name  expansion".
+IOS_ALIAS_HEADER = re.compile(r"^Exec mode aliases:\s*$")
+# An "uncheckable" acceptance is a human vouching for a device NetLeash cannot see into; it lapses.
+UNCHECKABLE_ACCEPT_DAYS = 7
 
 
 def alias_status(platform: str, output: str) -> tuple[str, list[str]]:
@@ -66,11 +71,11 @@ def alias_status(platform: str, output: str) -> tuple[str, list[str]]:
     if not lines or any(ERROR_LINE.search(ln) for ln in lines):
         return "uncheckable", [UNCHECKABLE]
     if kind == "ios_aliases":
-        if not any("aliases" in ln.lower() for ln in lines):
+        if not any(IOS_ALIAS_HEADER.match(ln) for ln in lines):
             return "uncheckable", [UNCHECKABLE]
         found = []
         for ln in lines:
-            if "aliases" in ln.lower():
+            if IOS_ALIAS_HEADER.match(ln):  # only the exact header shape is skipped
                 continue
             parts = ln.split(None, 1)
             if len(parts) == 2 and (parts[0].lower(), parts[1].strip().lower()) in IOS_DEFAULT_ALIASES:
@@ -154,12 +159,20 @@ class AliasStore:
         except (FileNotFoundError, ValueError):
             return {}
 
-    def ok(self, device: str, digest: str) -> bool:
-        return self._read().get(device) == digest
+    def ok(self, device: str, digest: str, now: float | None = None) -> bool:
+        entry = self._read().get(device)
+        if not isinstance(entry, dict) or entry.get("digest") != digest:
+            return False
+        if digest == alias_digest([UNCHECKABLE]):
+            at = entry.get("at")
+            now = time.time() if now is None else now
+            if not isinstance(at, (int, float)) or now - at > UNCHECKABLE_ACCEPT_DAYS * 86400:
+                return False
+        return True
 
     def accept(self, device: str, digest: str) -> None:
         data = self._read()
-        data[device] = digest
+        data[device] = {"digest": digest, "at": time.time()}
         private_file(self.path)
         self.path.write_text(json.dumps(data, indent=1, sort_keys=True))
 

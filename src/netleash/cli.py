@@ -158,7 +158,7 @@ def cmd_creds_set(args):
 
 def cmd_alias_ok(args):
     from . import tty
-    from .ops import AliasStore, alias_digest
+    from .ops import UNCHECKABLE_ACCEPT_DAYS, AliasStore, alias_digest
 
     tty.require_tty("alias-ok")
     ops = _ops(args)
@@ -171,6 +171,8 @@ def cmd_alias_ok(args):
     if state == "uncheckable":
         print(term_safe(f"{dev.name}: NetLeash CANNOT read the alias list with this account (error or no "
                         "reply). Check the device yourself (e.g. `show aliases exec` with a privileged account)."))
+        print(term_safe(f"This acceptance lapses after {UNCHECKABLE_ACCEPT_DAYS} days while the account stays "
+                        "unable to read aliases; a privileged read-only account avoids the repeat."))
         prompt = f"Type the device name ({dev.name}) to accept that this device has no harmful aliases: "
     else:
         print(term_safe(f"{dev.name} defines {len(lines)} alias(es):"))
