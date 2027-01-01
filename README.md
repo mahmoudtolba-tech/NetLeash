@@ -1,325 +1,217 @@
-# NetCommander v2.0
+# NetLeash
 
-**Modern Network Device Automation Tool with GUI**
+**Network automation an AI can use but cannot break your network with.**
 
-[![Author](https://img.shields.io/badge/Author-Mahmoud%20Tolba-blue.svg)](https://github.com/mahmoudtolba)
-![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
-![Python: 3.8+](https://img.shields.io/badge/Python-3.8+-green.svg)
+Connect Claude Code, Codex, Gemini CLI, Antigravity or a local model to your routers and
+switches. NetLeash is built around the safety of that connection:
 
-NetCommander is a powerful Python-based network automation tool designed to configure multiple network devices simultaneously via SSH. Created by **Mahmoud Tolba**, it features a modern graphical user interface, configuration profiles, command templates, and comprehensive reporting capabilities.
+- **Read-only by default**, and that is the supported path: the model runs only commands your policy
+  allows, by device *name*.
+- **Changes are plans only a human can approve, in a terminal.** The model can propose; it has no
+  tool to approve, apply or roll back.
+- **Backup and automatic rollback** for changes. Change and rollback are **EXPERIMENTAL: tested
+  against a simulated device in CI; not yet proven on a real network OS** (see
+  [What is proven](#what-is-proven-and-what-is-not)).
+- **A hash-chained, tamper-evident audit log** of every tool call and every human step.
+- **Strict host keys** and **credentials the model never sees** (OS keyring, env var or ssh-agent).
+- Works across [Netmiko](https://github.com/ktbyers/netmiko) platforms for reading, and with a
+  local model through Ollama.
 
-## Features
+> Formerly *NetCommander*. Version 3.0 is a rewrite; the old GUI and scripts are gone.
 
-### Core Functionality
-- **Multi-Device SSH Automation**: Execute commands on multiple devices concurrently
-- **IP Validation**: Automatic validation of IP addresses and CIDR notation support
-- **Connectivity Checking**: Pre-execution ping tests to verify device reachability
-- **Concurrent Execution**: Configurable parallel SSH connections for faster deployment
-- **Error Handling**: Comprehensive error detection and reporting
+See [Related work](#related-work) for close neighbours.
 
-### User Interface
-- **Modern GUI**: Clean, tabbed interface built with Tkinter
-- **Real-time Progress**: Live progress tracking and logging during execution
-- **Interactive Results**: Detailed view of execution results per device
-- **Easy Configuration**: Intuitive setup for credentials, IPs, and commands
+## 60-second quickstart
 
-### Configuration Management
-- **Profiles**: Save and load complete configurations including credentials
-- **Command Templates**: Pre-defined command sets for common tasks
-- **Execution History**: Track previous automation runs
-- **Secure Credential Storage**: Encrypted password storage using cryptography
-
-### Reporting
-- **Multiple Formats**: Export reports in Text, CSV, JSON, and HTML formats
-- **Detailed Output**: Complete command output and error information
-- **Execution Statistics**: Success rates, timing, and summary information
-- **Visual Reports**: Professional HTML reports with styling
-
-### Performance
-- **C++ Fast Ping Module**: Optional high-performance ping implementation
-- **Multi-threading**: Efficient concurrent operations
-- **Fallback Support**: Automatic fallback if C++ module unavailable
-
-## Installation
-
-### Prerequisites
-- Python 3.8 or higher
-- Linux, macOS, or Windows
-- For C++ module (optional): Python development headers
-
-### Quick Install
-
-#### Linux/macOS
 ```bash
-# Clone or download the repository
-cd NetCommander
+pipx install netleash        # after the PyPI release; until then: pipx install . (from a clone)
 
-# Run installation script
-chmod +x install.sh
-./install.sh
+cat > netleash.yaml <<'YAML'
+devices:
+  core-1:
+    host: 192.0.2.10
+    platform: cisco_ios        # cisco_ios/xe/nxos/xr, arista_eos, juniper_junos, huawei, frr
+    role: core
+    username: netops
+    auth: keyring              # keyring | env:VARNAME | agent   (never a password in this file)
+    mgmt: {interface: GigabitEthernet0/0}   # what carries SSH; plans may never touch it
+YAML
+
+netleash hostkey pin core-1          # compare the fingerprint with the device console
+netleash creds set device:core-1     # stored in your OS keyring
+netleash show core-1 "show ip interface brief"
 ```
 
-#### Windows
-```cmd
-# Clone or download the repository
-cd NetCommander
+No OS keyring (a headless server or container)? NetLeash refuses plain-text keyring backends, so
+use `auth: env:NETLEASH_PW_CORE1` in the inventory and export that variable in the shell that runs
+NetLeash, or `auth: agent` with ssh-agent.
 
-# Run installation script
-install.bat
-```
+Which clients were checked for 3.0 (qa, 2026-12-30): **RAN, connects** = installed and the
+client reported NetLeash connected; **config** = the client accepted the config, no live session;
+**docs only** = config written from the client's documentation, not run.
 
-### Manual Installation
+### Claude Code: RAN, connects
+
 ```bash
-# Create virtual environment
-python3 -m venv venv
-
-# Activate virtual environment
-# Linux/macOS:
-source venv/bin/activate
-# Windows:
-venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Optional: Build C++ module for better performance
-cd cpp
-python3 setup.py build_ext --inplace
-mv fast_ping*.so ../bin/
-cd ..
+claude mcp add netleash -- netleash -i /abs/path/netleash.yaml -p /abs/path/policy.yaml mcp
 ```
 
-## Usage
+Recommended `.claude/settings.json` (this **reduces accidental use**; it is not protection, see
+[Honest limits](#honest-limits)):
 
-### Starting the Application
+```json
+{
+  "permissions": {
+    "deny": ["Bash(netleash approve:*)", "Bash(netleash rollback:*)", "Bash(netleash clear:*)",
+             "Bash(netleash hostkey:*)", "Bash(netleash creds:*)", "Bash(netleash alias-ok:*)"]
+  }
+}
+```
 
-#### Linux/macOS
+### Codex: config (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.netleash]
+command = "netleash"
+args = ["-i", "/abs/path/netleash.yaml", "-p", "/abs/path/policy.yaml", "mcp"]
+```
+
+### Gemini CLI: RAN, connects (`~/.gemini/settings.json`)
+
+```json
+{ "mcpServers": { "netleash": { "command": "netleash",
+    "args": ["-i", "/abs/path/netleash.yaml", "-p", "/abs/path/policy.yaml", "mcp"] } } }
+```
+
+Gemini CLI only starts MCP servers in a **trusted folder**; in an untrusted one NetLeash shows as
+"Disabled".
+
+### Antigravity: docs only
+
+The same `mcpServers` block goes in `~/.gemini/config/mcp_config.json` (Manage MCP Servers, then
+View raw config).
+
+### A local model (Ollama), no MCP client needed: RAN (qwen3:4b)
+
 ```bash
-./run.sh
+ollama pull qwen3:4b
+netleash ask "Which interfaces on core-1 are down?"
 ```
 
-#### Windows
-```cmd
-run.bat
+`ask` calls the same tools with the same redaction and audit. It talks only to `127.0.0.1` unless
+you pass `--allow-remote` with an `https://` URL (the API key, if any, comes from
+`NETLEASH_MODEL_API_KEY`).
+
+## How a change works (EXPERIMENTAL)
+
+> Tested against a simulated device in CI; not yet proven on a real network OS. Try it on lab gear first.
+
+1. The model calls `propose_change` with config lines (indented lines belong to the line above),
+   an intent and optional post-checks such as `{"command": "show ip route", "expect": "10\\.9\\.9\\.0"}`.
+   Every line is checked against the policy. Nothing is sent to a device.
+2. You run `netleash approve <plan-id>` in a terminal. It reads the plan once, checks its hash and
+   shows the exact numbered lines, the post-checks, the current (redacted) config they touch, and
+   the model's description last, labelled "not checked". You type a fresh 6-character code shown
+   only there (valid 2 minutes, 3 tries).
+3. NetLeash backs up the running config, applies the lines, runs the post-checks and shows the
+   real diff. Any error, SSH drop, failed post-check or timeout rolls back that device and every
+   device already done. A rollback counts only if the running config then **equals the backup**;
+   otherwise the device is marked `needs-human` and gets no new plans until `netleash clear`.
+
+Backups are 0600 files under `~/.local/state/netleash/backups` and **contain secrets**; they are
+never shown to the model. `netleash backups prune` keeps 30 days. NetLeash does not save the
+running config to startup; you do that when you are happy.
+
+## What the model can and cannot do
+
+| MCP tool | What it does |
+|---|---|
+| `list_devices` | names, platform, role, host key pinned (no IPs unless the policy says `expose_hosts: true`) |
+| `device_facts` | TCP reachability, redacted version, alias status |
+| `run_show`, `run_show_many` | policy-checked read commands, output redacted and wrapped as untrusted data |
+| `get_config` | redacted running config, optionally one section |
+| `propose_change`, `plan_status`, `list_plans` | plans and their results |
+| `audit_tail` | the last audit entries |
+
+**There is no tool** to approve, apply, roll back, read credentials, reach a raw IP or CIDR, or
+edit the inventory or policy. A test asserts the exact tool list.
+
+### The command policy
+
+Order: shape checks (printable ASCII only; `;`, `?`, redirection and control characters refused)
+→ abbreviations expanded from a fixed table, ambiguous ones refused → pipes only from a per-platform
+list (`| include/exclude/begin/section/count`, Junos `| match`, `| display set`) → a **built-in floor
+no policy can lift** (device shells, aliases and schedulers, management-plane, boot/erase/reload,
+copy, configure, ...) → your `deny` list → your per-role allow-lists. The allow-list is the
+boundary; the deny list is the backstop. A device with exec aliases is refused until you review
+them (`netleash alias-ok`). Plans that could cut NetLeash's own SSH session are refused: the
+management interface, VRF or ACL, any vty, `ip routing` on/off, default routes, and routes whose
+prefix contains the address NetLeash connects from (set `mgmt: {out_of_band: true}` only if devices
+are reached over a separate management network that no plan's routes can affect).
+
+```yaml
+# policy.yaml
+roles:
+  core:
+    read_allow:   ['show (version|ip route.*|ip interface brief|interfaces.*|running-config.*)']
+    config_allow: ['interface Loopback\d+', 'description [ -~]{1,80}']
+deny: ['show tech-support']
 ```
 
-### Using the GUI
+## What is proven, and what is not
 
-#### 1. Setup Tab
-- **IP Configuration**:
-  - Manual entry: Enter IPs one per line (supports CIDR notation)
-  - From file: Browse to a file containing IP addresses
-  - Click "Validate IPs" to check validity
+- **Read-only mode is the default and the supported path.** It is tested against a simulated
+  IOS-style device (a test SSH server).
+- **Change and rollback are EXPERIMENTAL: tested against a simulated device in CI; not yet proven
+  on a real network OS.** On that simulated device the running config after rollback equals the
+  backup. `approve` therefore needs `--experimental-rollback` (inverse-line rollback for Cisco
+  IOS/IOS-XE and FRR) or, on any platform, `--no-rollback`.
+- Change plans support IOS-style CLIs (IOS, FRR) in 3.0. Reading works for the listed platforms,
+  but tests cover a simulated IOS device only.
+- Prompt-injection text in device output is returned inside an `untrusted` envelope. That is a
+  label for defence in depth, **not a guarantee**.
 
-- **SSH Credentials**:
-  - Enter username and password
-  - Optionally provide enable password for privileged mode
-  - Set SSH port (default: 22)
+## Honest limits
 
-- **Commands**:
-  - Enter commands one per line
-  - Load from file or use pre-defined templates
-  - Save custom templates for reuse
+- **If an AI also has an unrestricted shell as your OS user** (Claude Code's Bash, Codex exec), no
+  tool running as that user can fully stop it from acting like you: it can open its own terminal
+  and read the approval code. The deny rules above only reduce accidental use (`env`, `sh -c`, or
+  `python -m` get round them). **The strong setup is an MCP client profile with no shell tool.**
+- The audit log is tamper-*evident*, not tamper-proof: anyone with your account can rewrite the
+  whole chain. `netleash audit head` prints the head hash so you can note it elsewhere;
+  `netleash audit verify` checks the chain.
+- A low-privilege account that cannot read a device's alias list makes that device refused until
+  you vouch for it with `alias-ok`; that acceptance lapses after 7 days.
+- The management guard judges routes by the address NetLeash connects **from**. Behind NAT the
+  device may see another address; routes to that one are not caught. If NetLeash cannot read its
+  own address, every route change is refused.
+- Redaction masks lines after words like `password`, `secret`, `key`, `community` and hashes; it errs
+  wide and may hide harmless text.
 
-#### 2. Execution Tab
-- Configure concurrent connections (1-20)
-- Enable/disable pre-execution ping checks
-- Monitor real-time progress and logs
-- Start/stop execution
+## Related work
 
-#### 3. Results Tab
-- View summary statistics
-- Browse detailed results per device
-- Double-click devices to see full output
-- Export reports in multiple formats
+Described from each project's own README, as of our survey on 2026-12-30:
 
-### Command Templates
+- [rustjunosmcp](https://github.com/mechubsec/rustjunosmcp): Junos only; read-only by default,
+  per-device allow and deny lists, human approval the model cannot give itself, automatic rollback
+  through Junos `commit confirmed`, strict host keys. If you only run Junos, look at it.
+- [netmiko_mcp](https://github.com/ktbyers/netmiko_mcp) (by Netmiko's author): read-only by default,
+  global allow and deny lists.
+- [cisco-pyats-mcp-network-automation](https://github.com/CiscoDevNet/cisco-pyats-mcp-network-automation)
+  (Cisco DevNet): read-only by default, global allow and deny lists, strict host keys.
+- [junos-mcp-server](https://github.com/Juniper/junos-mcp-server) (Juniper): an MCP server for Junos devices.
 
-NetCommander includes pre-defined templates for common tasks:
+## Development
 
-- **VLAN Setup**: Configure multiple VLANs
-- **NTP Configuration**: Set up NTP servers
-- **Backup Configuration**: Save running config
-- **Show Device Info**: Display device information
-
-Create custom templates via the GUI or manually in `src/templates/`.
-
-### Configuration Profiles
-
-Save complete configurations including:
-- IP addresses
-- Commands
-- Credentials (encrypted)
-- Execution settings
-
-Load profiles quickly for repeated tasks.
-
-## Project Structure
-
-```
-NetCommander/
-├── src/
-│   ├── core/                # Core functionality
-│   │   ├── ip_validator.py  # IP validation
-│   │   ├── connectivity.py  # Ping operations
-│   │   └── ssh_handler.py   # SSH connections
-│   ├── gui/                 # GUI components
-│   │   └── main_window.py   # Main application
-│   ├── utils/               # Utilities
-│   │   ├── config_manager.py    # Profile management
-│   │   ├── logger.py            # Logging & reporting
-│   │   └── template_manager.py  # Templates & history
-│   └── templates/           # Command templates
-├── cpp/                     # C++ fast ping module
-│   ├── fast_ping.cpp
-│   ├── setup.py
-│   └── build.sh
-├── data/                    # Application data
-│   ├── profiles/            # Saved profiles
-│   ├── logs/                # Execution logs
-│   └── history/             # Execution history
-├── bin/                     # Compiled binaries
-├── requirements.txt         # Python dependencies
-├── setup.py                 # Package setup
-├── install.sh               # Installation script (Linux/Mac)
-├── install.bat              # Installation script (Windows)
-├── run.sh                   # Launcher script (Linux/Mac)
-└── run.bat                  # Launcher script (Windows)
+```bash
+pip install --require-hashes --no-deps -r requirements/ci.lock && pip install --no-deps --no-build-isolation .
+ruff check src tests && pytest -q
+pytest -m lab -q     # FRR container lab (see below), not run in CI
 ```
 
-## Examples
+Tests use a simulated SSH device on 127.0.0.1; nothing touches a real network. The FRR container lab
+(`-m lab`, opt-in) needs SYS_ADMIN for FRR's daemons; run it at your own choice (see `tests/test_lab_frr.py`).
 
-### Example 1: Configure VLANs on Multiple Switches
+## Licence
 
-1. Enter IP addresses in Setup tab:
-   ```
-   192.168.1.10
-   192.168.1.11
-   192.168.1.12
-   ```
-
-2. Select "VLAN Setup" template or enter commands:
-   ```
-   enable
-   conf t
-   vlan 10
-   name MANAGEMENT
-   vlan 20
-   name USERS
-   exit
-   ```
-
-3. Enter credentials and click "Start Execution"
-
-### Example 2: Collect Information from Routers
-
-1. Load IP addresses from file
-2. Select "Show Device Info" template
-3. Execute and export results as HTML report
-
-### Example 3: Subnet Configuration
-
-1. Enter subnet in CIDR notation:
-   ```
-   192.168.1.0/24
-   ```
-   (This will expand to all host IPs in the subnet)
-
-2. Configure commands and execute
-
-## Security Considerations
-
-- **Credential Storage**: Passwords are encrypted using Fernet (symmetric encryption)
-- **Key Management**: Encryption keys stored in `.key` file with restricted permissions
-- **SSH Security**: Uses Paramiko with configurable host key policies
-- **Local Storage**: All data stored locally, no external communication
-
-## Performance Optimization
-
-### C++ Fast Ping Module
-The optional C++ module provides significantly faster ping operations:
-- 5-10x faster than system ping
-- Lower overhead for large device counts
-- Automatic fallback if unavailable
-
-### Concurrent Connections
-Adjust based on your network and system:
-- Small networks: 5-10 concurrent connections
-- Large networks: 10-20 concurrent connections
-- Monitor system resources and adjust accordingly
-
-## Troubleshooting
-
-### Application won't start
-- Ensure Python 3.8+ is installed
-- Verify virtual environment is activated
-- Check all dependencies are installed
-
-### C++ module won't build
-- Install Python development headers:
-  - Ubuntu/Debian: `sudo apt-get install python3-dev`
-  - Fedora/RHEL: `sudo dnf install python3-devel`
-- The application works fine without it (uses fallback)
-
-### SSH connections fail
-- Verify credentials are correct
-- Check network connectivity
-- Ensure SSH is enabled on target devices
-- Verify firewall rules allow SSH traffic
-
-### Permission denied for ping
-- C++ module requires root for raw sockets
-- Application automatically uses fallback system ping
-- No action needed
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit pull requests or open issues for bugs and feature requests.
-
-If you find this project useful, please consider:
-- Starring the repository
-- Sharing it with others
-- Contributing improvements
-
-## Changelog
-
-### Version 2.0.0
-- Complete rewrite with modern GUI
-- Added configuration profile management
-- Implemented command templates
-- Added multiple report formats
-- Secure credential storage
-- C++ fast ping module
-- Execution history tracking
-- CIDR notation support
-- Concurrent execution controls
-- Real-time progress tracking
-
-### Version 1.0.0
-- Initial CLI-based implementation
-- Basic SSH automation
-- IP validation
-- Multi-threading support
-
-## Author
-
-**Mahmoud Tolba** - Network Automation Engineer
-
-Specialized in network automation, DevOps, and infrastructure management. NetCommander was created to simplify bulk network device configuration and management tasks.
-
-## Acknowledgments
-
-- Built with Python and Tkinter
-- SSH functionality via Paramiko
-- Encryption via Cryptography library
-- Inspired by network automation best practices
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
----
-
-**NetCommander** - Simplifying network device configuration at scale.
-
-Created by [Mahmoud Tolba](https://github.com/mahmoudtolba-tech)
+MIT, see [LICENSE](https://github.com/mahmoudtolba-tech/NetLeash/blob/main/LICENSE).

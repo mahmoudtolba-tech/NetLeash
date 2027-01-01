@@ -1,0 +1,17 @@
+# Example inventory. No credentials here: NetLeash refuses any key that looks like one.
+devices:
+  core-1:
+    host: 192.0.2.10            # documentation address (RFC 5737)
+    platform: cisco_ios
+    role: core
+    username: netops
+    auth: keyring              # netleash creds set device:core-1
+    enable: keyring            # netleash creds set device:core-1 --enable
+    mgmt: {interface: GigabitEthernet0/0, vrf: MGMT, acls: [SSH-IN]}
+  edge-frr:
+    host: 198.51.100.7
+    platform: frr
+    role: edge
+    username: netops
+    auth: agent                # ssh-agent key auth
+    mgmt: {interface: eth0}

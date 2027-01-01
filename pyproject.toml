@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "netleash"
+dynamic = ["version"]
+description = "Network automation an AI can use but cannot break your network with: read-only by default, policy-checked commands, human-approved changes."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Mahmoud Tolba" }]
+keywords = ["network-automation", "mcp", "ssh", "netmiko", "ai-safety", "cisco", "frr"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: System Administrators",
+  "Operating System :: POSIX",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Networking",
+]
+dependencies = [
+  "netmiko>=4.3,<5",
+  "paramiko>=3.4",
+  "keyring>=24",
+  "PyYAML>=6",
+  "mcp>=1.10,<2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5", "hatchling>=1.21"]
+
+[project.scripts]
+netleash = "netleash.cli:main"
+
+[project.urls]
+Source = "https://github.com/mahmoudtolba-tech/NetLeash"
+Issues = "https://github.com/mahmoudtolba-tech/NetLeash/issues"
+Changelog = "https://github.com/mahmoudtolba-tech/NetLeash/blob/main/CHANGELOG.md"
+
+[tool.hatch.version]
+path = "src/netleash/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/netleash"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["lab: needs the local container lab (not run in CI)"]
+addopts = "-m 'not lab'"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "S", "UP"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
