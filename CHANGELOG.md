@@ -3,7 +3,7 @@
 All notable changes to this project are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [3.0.0] - unreleased
+## [3.0.0] - 2027-01-01
 
 A rewrite. The project was called **NetCommander** and is now **NetLeash**: network automation an AI can use but cannot break your network with.
 Nothing from the 2.x code is kept, so there is no upgrade path from 2.x: install 3.0.0 fresh.

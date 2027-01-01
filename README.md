@@ -24,7 +24,7 @@ See [Related work](#related-work) for close neighbours.
 ## 60-second quickstart
 
 ```bash
-pipx install netleash        # after the PyPI release; until then: pipx install . (from a clone)
+pipx install netleash        # or: pip install netleash
 
 cat > netleash.yaml <<'YAML'
 devices:
